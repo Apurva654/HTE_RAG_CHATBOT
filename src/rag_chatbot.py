@@ -13,7 +13,12 @@ import time
 #Used to wait before retrying transient API failures.
 from pathlib import Path
 #used for Modern path handling.
-from typing import Dict, Iterable, List
+from typing import Dict, Iterable, List, Any
+import ssl
+import json
+import urllib.request
+import logging
+from functools import lru_cache
 #used for type hints.
 from uuid import uuid4
 #Used to create a fresh ChromaDB folder if Windows locks the old one.
@@ -40,40 +45,221 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
 DEFAULT_OLLAMA_MODEL = "llama3.2"
-DEFAULT_MAX_CONTEXT_CHARS = 8000
-DEFAULT_MAX_RETRIES = 2
-DEFAULT_FETCH_K = 20
+DEFAULT_HF_MODEL = "Qwen/Qwen2.5-7B-Instruct"
+
+# Hardcoded optimized backend retrieval settings
+SEARCH_TYPE = "mmr"
+TOP_K = 5
+FETCH_K = 20
+MAX_CONTEXT_CHARS = 8000
+MAX_RETRIES = 2
 
 #----------------------------------------------------------------------------------------
 """                      STEP 1-   DOCUMENT LOADING 📚
     Load all supported files from a folder using LangChain document loaders.
 """
-def load_documents(folder: str) -> List[Document]:
+# Configure logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+#----------------------------------------------------------------------------------------
+"""                      STEP 1-   GITHUB INGESTION & SYNC 📚
+"""
+
+@lru_cache(maxsize=32)
+def list_github_files(department: str) -> List[Dict[str, Any]]:
+    """
+    List all .pdf.en.txt files in the specified department folder from the mahGRs GitHub repo.
+    """
+    url = f"https://api.github.com/repos/orgpedia/mahGRs/contents/GRs/{department}"
+    logger.info(f"Fetching file list from GitHub: {url}")
     
-    folder_path = Path(folder)
-    if not folder_path.exists() or not folder_path.is_dir():
-        raise ValueError(f"Document folder does not exist: {folder}")
-
-    documents: List[Document] = []
-
-    txt_loader = DirectoryLoader(
-        str(folder_path),
-        glob="**/*.txt",
-        loader_cls=TextLoader,               #Specifies loader type.
-        loader_kwargs={"encoding": "utf-8"}, #Encoding for text files.
-        show_progress=True,
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     )
-    pdf_loader = DirectoryLoader(
-        str(folder_path),
-        glob="**/*.pdf",
-        loader_cls=PyPDFLoader,
-        show_progress=True,
+    
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=15) as response:
+            data = json.loads(response.read().decode())
+    except Exception as e:
+        logger.error(f"Failed to fetch file list from GitHub contents API: {e}")
+        raise
+
+    if not isinstance(data, list):
+        logger.warning(f"Unexpected API response type: {type(data)}")
+        return []
+
+    txt_files = []
+    for item in data:
+        if item.get("type") == "file" and item.get("name", "").endswith(".pdf.en.txt"):
+            txt_files.append({
+                "name": item["name"],
+                "path": item["path"],
+                "sha": item["sha"],
+                "download_url": item["download_url"],
+                "html_url": item.get("html_url", f"https://github.com/orgpedia/mahGRs/blob/main/{item['path']}")
+            })
+            
+    logger.info(f"Found {len(txt_files)} matching files in department {department}")
+    return txt_files
+
+
+def fetch_file_contents(download_url: str) -> str:
+    """
+    Download the raw text content of a file from GitHub.
+    """
+    logger.info(f"Downloading file content from: {download_url}")
+    req = urllib.request.Request(
+        download_url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
     )
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
 
-    for loader in (txt_loader, pdf_loader):
-        documents.extend(loader.load())       #Loads all files and combines them.
+    try:
+        with urllib.request.urlopen(req, context=ctx, timeout=15) as response:
+            return response.read().decode("utf-8")
+    except Exception as e:
+        logger.error(f"Failed to download file content from {download_url}: {e}")
+        raise
 
-    return documents
+
+def should_reindex(vector_store: Chroma, file_path: str, file_sha: str) -> str:
+    """
+    Check if a file needs to be indexed.
+    Returns:
+        "new": if the file is not yet in ChromaDB
+        "update": if the file is in ChromaDB but the SHA is different
+        "skip": if the file is in ChromaDB and the SHA matches
+    """
+    try:
+        results = vector_store.get(where={"github_path": file_path})
+        if not results or not results.get("metadatas"):
+            return "new"
+        
+        existing_sha = results["metadatas"][0].get("sha")
+        if existing_sha == file_sha:
+            return "skip"
+        return "update"
+    except Exception as e:
+        logger.warning(f"Error checking index status for {file_path}: {e}. Defaulting to re-index as new.")
+        return "new"
+
+
+def update_vector_store(vector_store: Chroma, file_path: str) -> None:
+    """
+    Delete any existing chunks for the specified file path from the vector store.
+    """
+    try:
+        logger.info(f"Removing old chunks for {file_path} from ChromaDB")
+        vector_store._collection.delete(where={"github_path": file_path})
+    except Exception as e:
+        logger.error(f"Failed to delete old chunks for {file_path} from ChromaDB: {e}")
+
+
+def embed_documents(
+    text: str,
+    filename: str,
+    github_path: str,
+    github_url: str,
+    sha: str,
+    department: str
+) -> List[Document]:
+    """
+    Chunk a text document and create Document objects with metadata.
+    """
+    doc = Document(
+        page_content=text,
+        metadata={
+            "filename": filename,
+            "github_path": github_path,
+            "github_url": github_url,
+            "sha": sha,
+            "department": department,
+            "source": "github"
+        }
+    )
+    return split_documents([doc])
+
+
+def sync_repository(
+    department: str,
+    vector_store: Chroma,
+    progress_callback=None
+) -> Dict[str, Any]:
+    """
+    Synchronizes the local vector store with the GitHub repository department directory.
+    Downloads, chunks, and embeds only new/modified files.
+    """
+    import time
+    start_time = time.time()
+    
+    new_indexed_count = 0
+    updated_count = 0
+    skipped_count = 0
+    
+    try:
+        files = list_github_files(department)
+    except Exception as e:
+        logger.error(f"Cannot sync: failed to fetch files from GitHub: {e}")
+        return {
+            "success": False,
+            "error": str(e),
+            "new_indexed": 0,
+            "updated": 0,
+            "skipped": 0,
+            "elapsed_time": 0.0
+        }
+
+    total_files = len(files)
+    for index, file in enumerate(files):
+        if progress_callback:
+            progress_callback(index, total_files, file["name"])
+            
+        status = should_reindex(vector_store, file["path"], file["sha"])
+        if status == "skip":
+            skipped_count += 1
+            logger.info(f"Skipping unchanged file: {file['name']}")
+            continue
+            
+        try:
+            content = fetch_file_contents(file["download_url"])
+            chunks = embed_documents(
+                text=content,
+                filename=file["name"],
+                github_path=file["path"],
+                github_url=file["html_url"],
+                sha=file["sha"],
+                department=department
+            )
+            
+            if status == "update":
+                update_vector_store(vector_store, file["path"])
+                updated_count += 1
+                logger.info(f"Updating file in vector store: {file['name']}")
+            else:
+                new_indexed_count += 1
+                logger.info(f"Indexing new file in vector store: {file['name']}")
+                
+            if chunks:
+                vector_store.add_documents(chunks)
+        except Exception as e:
+            logger.error(f"Failed to process file {file['name']}: {e}")
+            
+    elapsed_time = time.time() - start_time
+    return {
+        "success": True,
+        "new_indexed": new_indexed_count,
+        "updated": updated_count,
+        "skipped": skipped_count,
+        "elapsed_time": elapsed_time
+    }
 
 #----------------------------------------------------------------------------------------
 """                     STEP 2- DOCUMENT SPLITTING ⛓️‍💥
@@ -105,60 +291,16 @@ def build_embeddings(model: str):
       it is responsible for reusing or rebuilding the Chroma vector database
 """
 def build_or_load_vector_store(
-    docs_folder: str,
     persist_dir: str,
-    rebuild: bool,
     embedding_model: str,
 ) -> Chroma:
     embeddings = build_embeddings(embedding_model)
-    persist_path = Path(persist_dir)
     collection_name = "rag_hf_embeddings_google_llm"
-    
-    if rebuild and persist_path.exists():
-    #If user requested rebuilding AND the database folder already exists
-        try:
-            shutil.rmtree(persist_path) #Deletes old DB
-        except PermissionError:
-        #This catches an error if the folder cannot be deleted.
-            persist_path = Path(f"{persist_dir}_fresh_{uuid4().hex[:8]}")
-        #Instead of failing, it creates a new folder name.
-            print(
-                f"Could not clear locked ChromaDB folder. "
-                f"Using fresh index folder instead: {persist_path}"
-            )
-        persist_dir = str(persist_path)
-        #because Chroma expects a string path.
-
-    if persist_path.exists() and any(persist_path.iterdir()) and not rebuild:
-        #If DB folder exists AND folder contains data AND rebuild wasn't requested
-        print(f"Using existing ChromaDB index at: {persist_dir}")
-         #This loads the already-created database.
-        return Chroma(
-            collection_name=collection_name,
-            persist_directory=persist_dir,
-            embedding_function=embeddings,
-        )
-
-    print("Loading files...") #Loads files.
-    documents = load_documents(docs_folder)
-    if not documents:
-        raise ValueError(
-            f"No .txt or .pdf files found in {docs_folder}. Add files and try again."
-        )
-
-    print(f"Loaded {len(documents)} document pages/files.") #Chunks them.
-    chunks = split_documents(documents)
-    print(f"Created {len(chunks)} chunks.")
-
-    print("Building ChromaDB index...") # chunking, embedding, and storing of vectors
-    vector_store = Chroma.from_documents(
-        documents=chunks,
-        embedding=embeddings,
-        persist_directory=persist_dir,
+    return Chroma(
         collection_name=collection_name,
+        persist_directory=persist_dir,
+        embedding_function=embeddings,
     )
-    print(f"Index saved at: {persist_dir}")
-    return vector_store
 #----------------------------------------------------------------------------------------
 """                   STEP 5- CREATING LANGUAGE MODELS 🧑‍💻
       used to Create the language model instance for generating responses.
@@ -170,6 +312,8 @@ def resolve_model(provider: str, requested_model: str | None) -> str | None:
         return os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
     if provider == "ollama":
         return os.getenv("OLLAMA_MODEL", DEFAULT_OLLAMA_MODEL)
+    if provider == "huggingface":
+        return os.getenv("HF_MODEL", DEFAULT_HF_MODEL)
     return None
 
 
@@ -189,6 +333,25 @@ def build_llm(provider: str, model: str | None):
             temperature=0,
             base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434"),
         )
+    if provider == "huggingface":
+        hf_token = os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN")
+        if not hf_token:
+            raise ValueError(
+                "HUGGINGFACEHUB_API_TOKEN or HF_TOKEN is required. "
+                "Add it to your .env file."
+            )
+        os.environ["HUGGINGFACEHUB_API_TOKEN"] = hf_token
+        
+        from langchain_huggingface import ChatHuggingFace, HuggingFaceEndpoint
+        
+        llm = HuggingFaceEndpoint(
+            repo_id=model,
+            task="text-generation",
+            max_new_tokens=1024,
+            temperature=0.01,
+            huggingfacehub_api_token=hf_token,
+        )
+        return ChatHuggingFace(llm=llm)
     raise ValueError(f"Unsupported LLM provider: {provider}")
     # Low temperature keeps answers deterministic.
 
@@ -228,7 +391,7 @@ def expand_question(question: str) -> List[str]:
 
 def document_key(doc: Document) -> tuple:
     return (
-        doc.metadata.get("source", "unknown source"),
+        doc.metadata.get("filename") or doc.metadata.get("source", "unknown source"),
         doc.metadata.get("page"),
         doc.page_content[:120],
     )
@@ -247,7 +410,7 @@ def build_source_items(documents: List[Document]) -> List[Dict[str, str]]:
     source_items = []
     seen = set()
     for index, doc in enumerate(documents, start=1):
-        source = doc.metadata.get("source", "unknown source")
+        source = doc.metadata.get("filename") or doc.metadata.get("source", "unknown source")
         page = doc.metadata.get("page")
         label = f"{source}, page {page + 1}" if isinstance(page, int) else source
         if label in seen:
@@ -355,11 +518,11 @@ def answer_question_with_sources(
     vector_store: Chroma,
     llm,
     question: str,
-    top_k: int,
-    fetch_k: int,
-    search_type: str,
-    max_context_chars: int,
-    max_retries: int,
+    top_k: int = TOP_K,
+    fetch_k: int = FETCH_K,
+    search_type: str = SEARCH_TYPE,
+    max_context_chars: int = MAX_CONTEXT_CHARS,
+    max_retries: int = MAX_RETRIES,
 ) -> Dict[str, object]:
     retrieved_docs = retrieve_documents(vector_store, question, top_k, fetch_k, search_type)
     source_items = build_source_items(retrieved_docs)
@@ -413,11 +576,11 @@ def answer_question(
     vector_store: Chroma,
     llm,
     question: str,
-    top_k: int,
-    fetch_k: int,
-    search_type: str,
-    max_context_chars: int,
-    max_retries: int,
+    top_k: int = TOP_K,
+    fetch_k: int = FETCH_K,
+    search_type: str = SEARCH_TYPE,
+    max_context_chars: int = MAX_CONTEXT_CHARS,
+    max_retries: int = MAX_RETRIES,
 ) -> str:
     result = answer_question_with_sources(
         vector_store,
@@ -441,18 +604,33 @@ def run_chat(args) -> None:
     args.model = resolve_model(args.llm_provider, args.model)
     if args.llm_provider == "google" and not os.getenv("GOOGLE_API_KEY"):  #Stops execution if API key is missing.
         raise ValueError("GOOGLE_API_KEY is required. Add it to your .env file.")
+    if args.llm_provider == "huggingface" and not (os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN")):
+        raise ValueError("HUGGINGFACEHUB_API_TOKEN or HF_TOKEN is required. Add it to your .env file.")
 
     vector_store = build_or_load_vector_store( 
-        #Loads an existing vector DB or creates a new one
-        docs_folder=args.docs,
         persist_dir=args.persist_dir,
-        rebuild=args.rebuild,
         embedding_model=args.embedding_model,
     )
 
+    if args.sync:
+        print(f"Syncing department folder '{args.department}' with GitHub...")
+        def progress_print(idx, total, name):
+            print(f"[{idx+1}/{total}] Checking {name}...", end="\r")
+        sync_res = sync_repository(args.department, vector_store, progress_callback=progress_print)
+        print()
+        if sync_res.get("success"):
+            print(
+                f"Sync Completed!\n"
+                f" - New files indexed: {sync_res['new_indexed']}\n"
+                f" - Updated files: {sync_res['updated']}\n"
+                f" - Skipped files: {sync_res['skipped']}\n"
+                f" - Elapsed time: {sync_res['elapsed_time']:.2f}s"
+            )
+        else:
+            print(f"Sync Failed: {sync_res.get('error')}")
 
     llm = build_llm(args.llm_provider, args.model)
-    print("\n LESS GOO!!🥳 YOUR RAG file chatbot is ready.")
+    print("\n LESS GOO!! YOUR RAG file chatbot is ready.")
     if llm is None:
         print("Running in extractive mode, so no Gemini API quota is needed.")
     else:
@@ -462,7 +640,7 @@ def run_chat(args) -> None:
     while True:
         question = input("You: ").strip()
         if question.lower() in {"exit", "quit"}:
-            print("Goodbye! see you soon🫰")
+            print("Goodbye! see you soon")
             break
         if not question:   #Ignores blank input.
             continue
@@ -471,14 +649,9 @@ def run_chat(args) -> None:
             print("\nAssistant:")
             print(
                 answer_question(
-                    vector_store,
-                    llm,
-                    question,
-                    args.top_k,
-                    args.fetch_k,
-                    args.search_type,
-                    args.max_context_chars,
-                    args.max_retries,
+                    vector_store=vector_store,
+                    llm=llm,
+                    question=question,
                 )
             )
             print()
@@ -490,14 +663,9 @@ def run_chat(args) -> None:
                 )
                 print(
                     answer_question(
-                        vector_store,
-                        None,
-                        question,
-                        args.top_k,
-                        args.fetch_k,
-                        args.search_type,
-                        args.max_context_chars,
-                        args.max_retries,
+                        vector_store=vector_store,
+                        llm=None,
+                        question=question,
                     )
                 )
                 print()
@@ -517,24 +685,21 @@ def run_chat(args) -> None:
 def parse_args():
     parser = argparse.ArgumentParser(description="RAG-powered local file chatbot")
 
-    #Defines the folder from which files will be loaded
-    parser.add_argument("--docs", default="sample_files", help="Folder containing .txt/.pdf files")
-
     # Defines where the Chroma vector database is stored.
     parser.add_argument("--persist-dir", default="chroma_db_hf_google", help="ChromaDB storage folder")
 
     parser.add_argument(
         "--llm-provider",
-        choices=["google", "ollama", "extractive"],
+        choices=["google", "ollama", "huggingface", "extractive"],
         default=os.getenv("LLM_PROVIDER", "google"),
-        help="Use google for Gemini, ollama for a local LLM, or extractive without an LLM",
+        help="Use google for Gemini, ollama for a local LLM, huggingface for Hugging Face API, or extractive without an LLM",
     )
 
     # Defines which LLM model should be used.
     parser.add_argument(
         "--model",
         default=os.getenv("MODEL"),
-        help=f"LLM model name, for example {DEFAULT_GEMINI_MODEL} or {DEFAULT_OLLAMA_MODEL}",
+        help=f"LLM model name, for example {DEFAULT_GEMINI_MODEL}, {DEFAULT_OLLAMA_MODEL}, or {DEFAULT_HF_MODEL}",
     )
     
     # Defines which embedding model generates vectors.
@@ -544,33 +709,12 @@ def parse_args():
         help="Hugging Face sentence-transformer embedding model",
     )
     
-    #Defines how many chunks the retriever should return.
-    parser.add_argument("--top-k", type=int, default=6, help="Number of chunks to retrieve per query")
     parser.add_argument(
-        "--fetch-k",
-        type=int,
-        default=int(os.getenv("FETCH_K", DEFAULT_FETCH_K)),
-        help="Candidate chunks to inspect before MMR selects diverse sources",
+        "--department",
+        default="Higher_and_Technical_Education_Department",
+        help="GitHub department folder to sync, e.g. Higher_and_Technical_Education_Department",
     )
-    parser.add_argument(
-        "--search-type",
-        choices=["mmr", "similarity"],
-        default=os.getenv("SEARCH_TYPE", "mmr"),
-        help="Use mmr for diverse multi-document retrieval or similarity for closest matches",
-    )
-    parser.add_argument(
-        "--max-context-chars",
-        type=int,
-        default=int(os.getenv("MAX_CONTEXT_CHARS", DEFAULT_MAX_CONTEXT_CHARS)),
-        help="Maximum retrieved context characters to send to Gemini",
-    )
-    parser.add_argument(
-        "--max-retries",
-        type=int,
-        default=int(os.getenv("MAX_RETRIES", DEFAULT_MAX_RETRIES)),
-        help="Number of retries for transient Gemini connection failures",
-    )
-    parser.add_argument("--rebuild", action="store_true", help="Rebuild the ChromaDB index")
+    parser.add_argument("--sync", action="store_true", help="Sync the vector store with GitHub")
     return parser.parse_args()
 
 #----------------------------------------------------------------------------------------

@@ -86,3 +86,7 @@ To rebuild the vector database after changing files:
 python src/rag_chatbot.py --docs "C:\path\to\your\folder" --rebuild
  
 ### THANK YOU   o(=•ェ•=)m
+
+venv\Scripts\activate
+python src/rag_chatbot.py --llm-provider huggingface
+streamlit run src/web_dashboard.py
