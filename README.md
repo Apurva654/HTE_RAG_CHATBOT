@@ -1,92 +1,87 @@
-#    ""DOCVERSE""- 🤖🤖🤖 RAG-Powered File Chatbot 
+# GR-SAARTHI — Government Resolution RAG Chatbot
 
-## Local Document Question Answering System
+## Overview
 
-This project is a simple terminal chatbot that answers questions about files on your computer. It reads '.txt' and '.pdf' files from a folder, splits them into chunks, stores searchable embeddings in ChromaDB, retrieves the most relevant chunks for each question, and asks an LLM to answer only from those chunks.
+This repository contains a local Retrieval-Augmented Generation (RAG) chatbot for Government Resolution documents. It stores text embeddings in ChromaDB, retrieves relevant passages from synced documents, and generates grounded answers using a Hugging Face LLM.
 
-## What The Project Does-📖🔖
+The primary interface is a Streamlit dashboard at `src/web_dashboard.py`.
 
-1. Loads local '.txt' and '.pdf' files with LangChain document loaders.
-2. Splits documents with 'RecursiveCharacterTextSplitter'.
-3. Creates embeddings with Hugging Face sentence-transformer embeddings.
-4. Stores vectors locally in ChromaDB so indexing is reused between runs.
-5. Retrieves the top matching chunks for a user question.
-6. Sends those chunks to Gemini through a grounded prompt.
-7. Runs an interactive terminal chat loop and shows source files for each answer.
+## Key Features
 
-##  Proposed System Architecture:-
+- Local ChromaDB vector store for fast RAG retrieval
+- Hugging Face sentence-transformer embeddings
+- Grounded answer generation with a Hugging Face model
+- GitHub department sync for Government Resolution content
+- Question history and source citation in the dashboard
+- Extractive fallback when the LLM is unavailable
 
-The system has seven stages:
-1. File loading
-2. Chunking
-3. Embedding
-4. Vector storage
-5. Retrieval
-6. Prompting
-7. Answer generation
+## Requirements
+
+- Python 3.11 or newer
+- `pip` package manager
+- `requirements.txt` dependencies installed
 
 ## Setup
 
-### Create and activate a virtual environment:
+1. Create and activate a virtual environment:
 
- python -m venv venv
+   ```bash
+   python -m venv venv
+   .\venv\Scripts\activate
+   ```
 
-venv\Scripts\activate 
+2. Install dependencies:
 
-### Install dependencies:
+   ```bash
+   pip install -r requirements.txt
+   ```
 
-pip install -r requirements.txt
+3. Create a `.env` file in the repository root with your Hugging Face token:
 
+   ```text
+   HUGGINGFACEHUB_API_TOKEN=hf_your_token_here
+   ```
 
-## Run With Google API Key And Hugging Face Embeddings
+4. Optional: add Google API support for Gemini or speech/vision features:
 
-Create a `.env` file, then add your Google API key:
+   ```text
+   GOOGLE_API_KEY=your_google_api_key_here
+   ```
 
-GOOGLE_API_KEY=your_google_api_key_here
+## Running the Streamlit Dashboard
 
-## Run:
- 
-python src/rag_chatbot.py --docs sample_files --model gemini-2.0-flash --rebuild
+Start the dashboard with:
 
-## Run With Ollama Local LLM
-
-Install Ollama from https://ollama.com/download, then pull a local chat model:
-
-ollama pull llama3.2
-
-Run the chatbot with Ollama:
-
-python src/rag_chatbot.py --docs sample_files --llm-provider ollama --model llama3.2 --rebuild
-
-For a smaller/faster model, try:
-
-ollama pull qwen2.5:1.5b
-
-python src/rag_chatbot.py --docs sample_files --llm-provider ollama --model qwen2.5:1.5b
-
-If Gemini disconnects, retry with a smaller prompt:
-
-python src/rag_chatbot.py --docs sample_files --model gemini-2.0-flash --top-k 2 --max-context-chars 4000 --max-retries 3
-
-If Gemini quota is exhausted, fix the Google API project by enabling billing or using a Google API key from a project with available Gemini quota.
-
-Only use this no-LLM fallback when Gemini is unavailable and you still want retrieved source passages:
-
-python src/rag_chatbot.py --docs sample_files --llm-provider extractive
-
-
-## If u have to Use Your Own Folder
-
-Place '.txt' and '.pdf' files in any local folder, then run:
-
-python src/rag_chatbot.py --docs "C:\path\to\your\folder"
-
-To rebuild the vector database after changing files:
-
-python src/rag_chatbot.py --docs "C:\path\to\your\folder" --rebuild
- 
-### THANK YOU   o(=•ェ•=)m
-
-venv\Scripts\activate
-python src/rag_chatbot.py --llm-provider huggingface
+```bash
 streamlit run src/web_dashboard.py
+```
+
+The app opens in your browser and shows:
+
+- Ask Question tab
+- User History tab
+- GitHub sync panel for `Higher_and_Technical_Education_Department`
+
+## GitHub Document Sync
+
+In the dashboard, use the `GitHub Department Folder` input to set the repository sync path and click **Sync with GitHub**.
+
+This downloads `.pdf.en.txt` documents and indexes them into ChromaDB.
+
+## Terminal Usage (Optional)
+
+The repository also includes a terminal entry point via `src/rag_chatbot.py`.
+
+Example run:
+
+```bash
+python src/rag_chatbot.py --docs sample_files --llm-provider huggingface --model tiiuae/falcon-7b-instruct --rebuild
+```
+
+If you want extractive-only answers without an LLM provider:
+
+```bash
+python src/rag_chatbot.py --docs sample_files --llm-provider extractive --rebuild
+```
+
+

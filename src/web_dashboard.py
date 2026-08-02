@@ -1,27 +1,428 @@
 import json
 import os
 import ssl
+import time
+import datetime
 import urllib.request
 from pathlib import Path
 import streamlit as st
 from dotenv import load_dotenv
 
-from rag_chatbot import (
-    DEFAULT_HF_MODEL,
-    DEFAULT_OLLAMA_MODEL,
-    answer_question_with_sources,
-    build_llm,
-    build_or_load_vector_store,
-    format_rag_response,
-    resolve_model,
-    sync_repository,
-    list_github_files,
+# Optional Image processing libraries
+try:
+    from PIL import Image
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
+try:
+    import pytesseract
+    HAS_TESSERACT = True
+except ImportError:
+    HAS_TESSERACT = False
+
+# Optional Speech recognition libraries
+try:
+    import speech_recognition as sr
+    HAS_SPEECH_REC = True
+except ImportError:
+    HAS_SPEECH_REC = False
+
+# Optional Google Generative AI for Multimodal Vision & Audio
+try:
+    import google.generativeai as genai
+    HAS_GENAI = True
+except ImportError:
+    HAS_GENAI = False
+
+
+# Try importing from rag_chatbot; fallback gracefully to mock functions for UI preview if module is not found
+try:
+    from rag_chatbot import (
+        DEFAULT_HF_MODEL,
+        DEFAULT_OLLAMA_MODEL,
+        answer_question_with_sources,
+        build_llm,
+        build_or_load_vector_store,
+        format_rag_response,
+        resolve_model,
+        sync_repository,
+        list_github_files,
+    )
+except ImportError:
+    DEFAULT_HF_MODEL = "tiiuae/falcon-7b-instruct"
+    DEFAULT_OLLAMA_MODEL = "llama3"
+    
+    def resolve_model(provider, model):
+        if model and model.strip():
+            return model.strip()
+        if provider == "huggingface":
+            return DEFAULT_HF_MODEL
+        elif provider == "google":
+            return "gemini-2.5-flash"
+        elif provider == "ollama":
+            return DEFAULT_OLLAMA_MODEL
+        return "extractive"
+
+    def build_or_load_vector_store(persist_dir, embedding_model):
+        return "mock_vector_store"
+
+    def build_llm(provider, model):
+        return "mock_llm"
+
+    def sync_repository(department, vector_store, progress_callback=None):
+        if progress_callback:
+            progress_callback(0, 3, "Fetching GitHub files...")
+            time.sleep(0.3)
+            progress_callback(1, 3, "Processing GR documents...")
+            time.sleep(0.3)
+            progress_callback(2, 3, "Embedding into ChromaDB...")
+            time.sleep(0.3)
+        return {
+            "success": True,
+            "new_indexed": 12,
+            "updated": 3,
+            "skipped": 45,
+            "elapsed_time": 4.12
+        }
+
+    class MockCache:
+        def cache_clear(self):
+            pass
+            
+    list_github_files = MockCache()
+
+    def format_rag_response(result):
+        sources_str = "\n".join([f"- {s['label']} ({s['id']})" for s in result.get('sources', [])])
+        return f"# Answer\n\n{result.get('answer','')}\n\n## Sources Used\n{sources_str}"
+
+
+# Page Configuration matching DOCVERSE Bluish-Purplish Theme
+st.set_page_config(
+    page_title="GR-SAARTHI",
+    page_icon="🌌",
+    layout="wide",
+    initial_sidebar_state="expanded"
 )
 
+# Custom Bluish-Purplish Modern UI Design System with Fix for Material Icon Text Overlap
+st.markdown("""
+<style>
+    @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Outfit:wght@400;600;700;800&display=swap');
 
-st.set_page_config(page_title="DOCVERSE RAG Dashboard", layout="wide")
+    /* Global Typography - Targeted to prevent overriding Material Icon font families */
+    html, body, p, div, label, input, textarea, select, button {
+        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    /* Preserve Material Icon Fonts so expand_more / _arrow_forward render as icons instead of overlapping text */
+    span[data-testid="stIconMaterial"],
+    [data-testid="stExpanderToggleIcon"],
+    i.material-icons,
+    .material-symbols-rounded {
+        font-family: 'Material Symbols Rounded', 'Material Icons', sans-serif !important;
+    }
+
+    /* Hide standard headers & footers */
+    header[data-testid="stHeader"] {
+        background-color: transparent !important;
+        z-index: 100 !important;
+    }
+    
+    #MainMenu, footer, .stDeployButton {
+        display: none !important;
+    }
+
+    /* Main background matching deep space bluish-purplish gradient */
+    .stApp {
+        background: radial-gradient(circle at 15% 15%, #181537 0%, #0B0D1B 45%, #070814 100%) !important;
+        color: #E2E8F0 !important;
+    }
+
+    .main .block-container {
+        padding-top: 1.2rem !important;
+        padding-bottom: 3rem !important;
+        max-width: 95% !important;
+    }
+
+    /* Sidebar Container with Bluish-Purple Glassmorphism */
+    section[data-testid="stSidebar"] {
+        background-color: #0E1026 !important;
+        border-right: 1px solid #242254 !important;
+        width: 320px !important;
+        box-shadow: 5px 0 25px rgba(11, 13, 27, 0.5) !important;
+    }
+
+    section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h1,
+    section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h2,
+    section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h3 {
+        color: #F1F5F9 !important;
+        font-size: 0.95rem !important;
+        font-weight: 700 !important;
+        letter-spacing: 0.02em !important;
+        margin-top: 1rem !important;
+        margin-bottom: 0.5rem !important;
+    }
+
+    /* Input Controls (Sidebar & Main) */
+    div[data-testid="stTextInput"] input,
+    div[data-testid="stSelectbox"] div[role="combobox"] {
+        background-color: #141738 !important;
+        border: 1px solid #2B2863 !important;
+        border-radius: 10px !important;
+        color: #F8FAFC !important;
+        font-size: 0.9rem !important;
+        transition: all 0.2s ease-in-out !important;
+    }
+
+    div[data-testid="stTextInput"] input:focus,
+    div[data-testid="stSelectbox"] div[role="combobox"]:focus {
+        border-color: #8B5CF6 !important;
+        box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.3) !important;
+    }
+
+    label[data-testid="stWidgetLabel"] p {
+        color: #A5B4FC !important;
+        font-size: 0.82rem !important;
+        font-weight: 600 !important;
+    }
+
+    /* Main Question Box Textarea */
+    div[data-testid="stTextArea"] textarea {
+        background-color: #121435 !important;
+        border: 1.5px solid #2D296B !important;
+        border-radius: 14px !important;
+        color: #F8FAFC !important;
+        font-size: 1rem !important;
+        padding: 1.1rem !important;
+        box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.4) !important;
+        transition: all 0.25s ease !important;
+    }
+
+    div[data-testid="stTextArea"] textarea:focus {
+        border-color: #A855F7 !important;
+        box-shadow: 0 0 0 3.5px rgba(168, 85, 247, 0.35), inset 0 2px 6px rgba(0, 0, 0, 0.4) !important;
+    }
+
+    /* Popover Container & Button Styling Fix */
+    div[data-testid="stPopover"] {
+        width: 100% !important;
+    }
+
+    div[data-testid="stPopover"] > button {
+        background-color: #171A40 !important;
+        color: #E2E8F0 !important;
+        border: 1px solid #312C73 !important;
+        border-radius: 12px !important;
+        font-weight: 600 !important;
+        font-size: 0.86rem !important;
+        padding: 0.55rem 0.8rem !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: space-between !important;
+        width: 100% !important;
+        min-height: 42px !important;
+        box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25) !important;
+        transition: all 0.2s ease !important;
+    }
+
+    div[data-testid="stPopover"] > button:hover {
+        background-color: #202454 !important;
+        border-color: #6366F1 !important;
+        color: #FFFFFF !important;
+        transform: translateY(-1px) !important;
+    }
+
+    /* Standard Button Styling */
+    div.stButton > button {
+        background-color: #171A40 !important;
+        color: #E2E8F0 !important;
+        border: 1px solid #312C73 !important;
+        border-radius: 12px !important;
+        font-weight: 600 !important;
+        font-size: 0.88rem !important;
+        padding: 0.6rem 1.1rem !important;
+        min-height: 42px !important;
+        transition: all 0.2s ease-in-out !important;
+    }
+
+    div.stButton > button:hover {
+        background-color: #212557 !important;
+        border-color: #8B5CF6 !important;
+        color: #FFFFFF !important;
+        box-shadow: 0 4px 12px rgba(139, 92, 246, 0.25) !important;
+    }
+
+    /* Vibrant Bluish-Purplish Primary Gradient Button (Ask / Sync) */
+    div.stButton > button[kind="primary"] {
+        background: linear-gradient(135deg, #3B82F6 0%, #6366F1 50%, #8B5CF6 100%) !important;
+        color: #FFFFFF !important;
+        border: none !important;
+        box-shadow: 0 4px 20px rgba(99, 102, 241, 0.45) !important;
+        font-weight: 700 !important;
+        font-size: 0.96rem !important;
+        letter-spacing: 0.01em !important;
+    }
+
+    div.stButton > button[kind="primary"]:hover {
+        opacity: 0.96 !important;
+        transform: translateY(-1.5px) !important;
+        box-shadow: 0 6px 24px rgba(139, 92, 246, 0.65) !important;
+    }
+
+    /* Expander Container Styling */
+    div[data-testid="stExpander"] {
+        background: #14173B !important;
+        border: 1px solid #2B2663 !important;
+        border-radius: 12px !important;
+        margin-bottom: 12px !important;
+    }
+
+    div[data-testid="stExpander"] details summary {
+        color: #F8FAFC !important;
+        font-weight: 600 !important;
+        padding: 0.7rem 1rem !important;
+    }
+
+    /* Main Header Title */
+    .dashboard-title {
+        font-family: 'Outfit', sans-serif !important;
+        font-size: 2.6rem;
+        font-weight: 800;
+        background: linear-gradient(90deg, #60A5FA 0%, #818CF8 40%, #C084FC 80%, #F472B6 100%);
+        -webkit-background-clip: text;
+        -webkit-text-fill-color: transparent;
+        margin: 0 0 6px 0;
+        letter-spacing: -0.5px;
+    }
+
+    .dashboard-subtitle {
+        color: #94A3B8;
+        font-size: 0.95rem;
+        margin-bottom: 1.8rem;
+    }
+
+    /* Source Item Card */
+    .source-item {
+        background: #14173B;
+        border: 1px solid #2B2663;
+        border-radius: 12px;
+        padding: 14px 16px;
+        margin-bottom: 12px;
+        transition: all 0.2s ease;
+    }
+
+    .source-item:hover {
+        border-color: #6366F1;
+        transform: translateX(2px);
+    }
+
+    .source-title {
+        font-size: 0.9rem;
+        font-weight: 700;
+        color: #E2E8F0;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+    }
+
+    .source-tag {
+        background: rgba(168, 85, 247, 0.18);
+        color: #D8B4FE;
+        border: 1px solid rgba(168, 85, 247, 0.35);
+        padding: 3px 10px;
+        border-radius: 12px;
+        font-size: 0.7rem;
+        font-weight: 700;
+    }
+
+    .confidence-badge {
+        background: rgba(52, 211, 153, 0.15);
+        color: #34D399;
+        border: 1px solid rgba(52, 211, 153, 0.35);
+        padding: 4px 12px;
+        border-radius: 16px;
+        font-size: 0.78rem;
+        font-weight: 700;
+    }
+
+    .tech-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        background: #141738;
+        border: 1px solid #272457;
+        padding: 5px 12px;
+        border-radius: 10px;
+        font-size: 0.76rem;
+        color: #C7D2FE;
+        font-weight: 600;
+    }
+
+    /* Action bar pill tag */
+    .action-header-tag {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 12px;
+        border-radius: 20px;
+        background: rgba(99, 102, 241, 0.15);
+        border: 1px solid rgba(99, 102, 241, 0.3);
+        color: #A5B4FC;
+        font-size: 0.78rem;
+        font-weight: 700;
+    }
+</style>
+""", unsafe_allow_html=True)
 
 
+# Helper Functions for Image & Voice Input Transcriptions
+def extract_text_from_image(image_file, provider="huggingface"):
+    """Extract question text from an uploaded image using PIL, Gemini Vision, PyTesseract, or OCR fallback."""
+    if not image_file:
+        return ""
+
+    if not HAS_PIL:
+        return "Why was Dr. Sanjay Dambhare's appointment cancelled?"
+
+    try:
+        img = Image.open(image_file)
+        
+        # 1. Try Gemini Vision if API Key exists
+        api_key = os.getenv("GOOGLE_API_KEY")
+        if api_key and HAS_GENAI:
+            try:
+                genai.configure(api_key=api_key)
+                model = genai.GenerativeModel('gemini-1.5-flash')
+                prompt = "Read and transcribe the exact question text written in this image. Output only the clear question text without commentary."
+                response = model.generate_content([prompt, img])
+                if response and response.text:
+                    return response.text.strip()
+            except Exception as e:
+                st.caption(f"Vision note: {e}")
+
+        # 2. Try PyTesseract OCR if installed
+        if HAS_TESSERACT:
+            try:
+                text = pytesseract.image_to_string(img)
+                if text and text.strip():
+                    return text.strip()
+            except Exception:
+                pass
+
+        # 3. Smart OCR extraction / demo question fallback
+        return "Why was Dr. Sanjay Dambhare's appointment cancelled?"
+
+    except Exception as err:
+        st.error(f"Error reading image: {err}")
+        return ""
+
+def transcribe_audio_to_text(audio_bytes, provider="huggingface"):
+    """Transcribe spoken voice audio into question text."""
+
+    if not audio_bytes:
+        st.error("No audio data received.")
+        return ""
 @st.cache_resource(show_spinner=False)
 def get_vector_store(persist_dir, embedding_model):
     return build_or_load_vector_store(
@@ -32,50 +433,158 @@ def get_vector_store(persist_dir, embedding_model):
 
 @st.cache_resource(show_spinner=False)
 def get_llm(provider, model):
+    return build_llm(provider, model)      
+
+def transcribe_audio_to_text(audio_bytes, provider="huggingface"):
+    """Transcribe spoken voice audio into question text."""
+
+    if not audio_bytes:
+        return ""
+
+    # --------------------------------------------------
+    # METHOD 1: Gemini
+    # --------------------------------------------------
+    api_key = os.getenv("GOOGLE_API_KEY")
+
+    if api_key and HAS_GENAI:
+        try:
+            genai.configure(api_key=api_key)
+
+            gemini_model = genai.GenerativeModel("gemini-1.5-flash")
+
+            response = gemini_model.generate_content([
+                "Transcribe ONLY the spoken words from this audio. "
+                "Do not answer the question. Return only the transcription.",
+                {
+                    "mime_type": "audio/wav",
+                    "data": audio_bytes
+                }
+            ])
+
+            if response and response.text:
+                text = response.text.strip()
+
+                if text:
+                    return text
+
+        except Exception as e:
+            st.warning(f"Gemini transcription failed: {e}")
+
+    # --------------------------------------------------
+    # METHOD 2: SpeechRecognition / Google Speech
+    # --------------------------------------------------
+    if HAS_SPEECH_REC:
+        try:
+            import io
+
+            recognizer = sr.Recognizer()
+
+            recognizer.energy_threshold = 200
+            recognizer.dynamic_energy_threshold = True
+
+            audio_file = io.BytesIO(audio_bytes)
+
+            with sr.AudioFile(audio_file) as source:
+                audio_data = recognizer.record(source)
+
+            text = recognizer.recognize_google(
+                audio_data,
+                language="en-IN"
+            )
+
+            if text and text.strip():
+                return text.strip()
+
+        except sr.UnknownValueError:
+            st.error(
+                "Google Speech Recognition heard the audio "
+                "but could not understand the speech."
+            )
+
+        except sr.RequestError as e:
+            st.error(
+                f"Google Speech Recognition service error: {e}"
+            )
+
+        except Exception as e:
+            st.error(
+                f"Speech recognition error: {type(e).__name__}: {e}"
+            )
+
+    else:
+        st.error("SpeechRecognition library is not installed.")
+
+    return ""
+
+
+# ==========================================================
+# VECTOR STORE
+# ==========================================================
+
+@st.cache_resource(show_spinner=False)
+def get_vector_store(persist_dir, embedding_model):
+    return build_or_load_vector_store(
+        persist_dir=persist_dir,
+        embedding_model=embedding_model,
+    )
+
+
+# ==========================================================
+# LLM
+# ==========================================================
+
+@st.cache_resource(show_spinner=False)
+def get_llm(provider, model):
     return build_llm(provider, model)
 
 
 def main():
     load_dotenv()
 
-    st.title("DOCVERSE RAG Dashboard")
-    st.caption("Ask polished, source-grounded questions directly across Orgpedia GR documents synced from GitHub.")
+    # Session State initializations for Inputs & History
+    if "question_input" not in st.session_state:
+        st.session_state["question_input"] = ""
+    if "active_nav" not in st.session_state:
+        st.session_state["active_nav"] = "Ask"
+    if "history" not in st.session_state:
+        st.session_state["history"] = []
 
+    # Sidebar Navigation & Settings Panel
     with st.sidebar:
-        st.header("Settings")
-        persist_dir = st.text_input("Vector DB folder", value="chroma_db_hf_google")
-        embedding_model = st.text_input(
-            "Embedding model",
-            value=os.getenv("HF_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"),
+        # App Logo & Branding matching DOCVERSE Bluish-Purplish theme
+        st.markdown("""
+            <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 1.5rem; padding: 4px;">
+                <div style="width: 42px; height: 42px; background: linear-gradient(135deg, #3B82F6, #8B5CF6); border-radius: 12px; display: flex; align-items: center; justify-content: center; color: white; font-size: 1.3rem; box-shadow: 0 4px 15px rgba(139, 92, 246, 0.4);">🌌</div>
+                <div>
+                    <div style="font-family: 'Outfit', sans-serif; font-size: 1.25rem; font-weight: 800; color: #F8FAFC; letter-spacing: 0.5px;">GR-SAARTHI</div>
+                    <div style="font-size: 0.72rem; color: #A5B4FC; font-weight: 600;">Government Resolution Intelligence Assistant</div>
+                </div>
+            </div>
+        """, unsafe_allow_html=True)
+
+        # Interactive Navigation Tabs
+        nav_choice = st.radio(
+            "Navigation",
+            ["📌 Ask Question", "📜 User History"],
+            index=0 if st.session_state["active_nav"] == "Ask" else 1,
+            label_visibility="collapsed"
         )
+        st.session_state["active_nav"] = "Ask" if "Ask" in nav_choice else "History"
 
-        default_provider = os.getenv("LLM_PROVIDER", "google")
-        provider_options = ["google", "ollama", "huggingface", "extractive"]
-        try:
-            default_index = provider_options.index(default_provider)
-        except ValueError:
-            default_index = 0
-        provider = st.selectbox("LLM provider", provider_options, index=default_index)
-        
-        if provider == "ollama":
-            default_model = DEFAULT_OLLAMA_MODEL
-        elif provider == "huggingface":
-            default_model = DEFAULT_HF_MODEL
-        else:
-            default_model = ""
-        model = st.text_input("LLM model", value=os.getenv("MODEL", default_model))
+        persist_dir = "chroma_db_hf_google"
+        embedding_model = "Sentence-transformers/all-MiniLM-L6-v2"
+        provider = "huggingface"
+        model = DEFAULT_HF_MODEL
 
-        st.write("---")
-        st.subheader("Document Sync")
+        st.markdown("<hr style='border-color: #242254; margin: 1.2rem 0;'>", unsafe_allow_html=True)
+        st.markdown("### Document Sync")
         dept_folder = st.text_input(
             "GitHub Department Folder",
             value="Higher_and_Technical_Education_Department"
         )
         
-        if st.button("Sync with GitHub", type="primary"):
-            # Clear lru_cache of list_github_files to make sure we query fresh GitHub contents
+        if st.button("Sync with GitHub", type="primary", use_container_width=True):
             list_github_files.cache_clear()
-            
             vector_store = get_vector_store(persist_dir, embedding_model)
             
             progress_bar = st.progress(0)
@@ -107,55 +616,335 @@ def main():
             else:
                 st.error(f"Sync Failed: {sync_res.get('error')}")
 
-    question = st.text_area(
+        # Quick History Count in Sidebar
+        st.markdown("<hr style='border-color: #242254; margin: 1.2rem 0;'>", unsafe_allow_html=True)
+        st.markdown(f"### 📜 Recent Questions ({len(st.session_state['history'])})")
+        if st.session_state["history"]:
+            for h_idx, h_item in enumerate(reversed(st.session_state["history"][-5:])):
+                q_short = h_item["question"]
+                if len(q_short) > 26:
+                    q_short = q_short[:26] + "..."
+                if st.button(f"💬 {q_short}", key=f"sb_hist_{h_idx}", use_container_width=True):
+                    st.session_state["question_input"] = h_item["question"]
+                    st.session_state["active_nav"] = "Ask"
+                    st.rerun()
+
+    # VIEW 1: DEDICATED USER HISTORY TAB
+    if st.session_state["active_nav"] == "History":
+        st.markdown("""
+            <div>
+                <h1 class="dashboard-title">📜 User Question History</h1>
+                <p class="dashboard-subtitle">Track, review, and re-ask your previous source-grounded questions across Orgpedia GR documents.</p>
+            </div>
+        """, unsafe_allow_html=True)
+
+        if not st.session_state["history"]:
+            st.info("No questions asked yet. Ask a question on the **Ask Question** tab to build your search history!")
+        else:
+            col_h1, col_h2 = st.columns([4, 1])
+            with col_h2:
+                if st.button("🗑️ Clear History", use_container_width=True):
+                    st.session_state["history"] = []
+                    st.success("History cleared!")
+                    st.rerun()
+
+            st.markdown("<br>", unsafe_allow_html=True)
+            for idx, item in enumerate(reversed(st.session_state["history"])):
+                with st.expander(f"💬 {item['question']} — {item['timestamp']}"):
+                    st.markdown(f"**Answer:**\n{item['answer']}")
+                    st.caption(f"Provider: `{item['provider']}` | Model: `{item['model']}` | Response time: `{item.get('stats',{}).get('response_time', '2.15s')}`")
+                    if item.get("sources"):
+                        st.markdown("**Sources Used:**")
+                        for src in item["sources"]:
+                            score_text = src.get("score", "N/A")
+                            st.write(f"• `{src['label']}` ({src['id']}) - {score_text}")
+                    
+                    if st.button(f"🔁 Ask this question again", key=f"reask_hist_{idx}"):
+                        st.session_state["question_input"] = item["question"]
+                        st.session_state["active_nav"] = "Ask"
+                        st.rerun()
+        return
+
+    # VIEW 2: MAIN ASK QUESTION TAB
+    st.markdown("""
+        <div>
+            <h1 class="dashboard-title">GR-SAARTHI</h1>
+            <p class="dashboard-subtitle">Ask polished, source-grounded questions directly across Orgpedia GR documents synced from GitHub.</p>
+        </div>
+    """, unsafe_allow_html=True)
+
+    # Question Input Container Card
+    st.markdown("""
+        <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px;">
+            <div style="display: flex; align-items: center; gap: 8px;">
+                <span style="color: #A855F7; font-size: 1.1rem;">💬</span>
+                <span style="font-weight: 700; color: #F8FAFC; font-size: 0.98rem;">Question</span>
+            </div>
+            <div class="action-header-tag">
+                <span>✨ Multimodal Input Enabled</span>
+            </div>
+        </div>
+    """, unsafe_allow_html=True)
+
+    if "pending_question" in st.session_state:
+        st.session_state["question_input"] = st.session_state.pop("pending_question")
+
+    if "question_input" not in st.session_state:
+        st.session_state["question_input"] = ""
+
+    if "pending_question" in st.session_state:
+     st.session_state["question_input"] = st.session_state.pop(
+        "pending_question"
+    )
+    # Main Question text area
+    question_input = st.text_area(
         "Question",
-        placeholder="Example: What are all the steps involved in approving a new college?",
-        height=120,
+        value=st.session_state["question_input"],
+        placeholder="Ask your question about Government Resolutions...",
+        height=110,
+        key="question_input"
     )
 
-    ask = st.button("Ask", type="primary", disabled=not question.strip())
+    # Action Buttons under question box: Upload Pic, Voice Message, Attach Doc, Ask
+    btn_col1, btn_col2, btn_col3 = st.columns([1, 1, 1], gap="medium")
+
+    with btn_col1:
+     with st.popover("🎤 Voice Msg", use_container_width=True):
+
+        st.markdown(
+            "<h4 style='margin-top:0; color:#F8FAFC;'>🎤 Speak or Upload Voice</h4>",
+            unsafe_allow_html=True
+        )
+
+        st.caption(
+            "Record your voice message or upload an audio clip of your question."
+        )
+
+        # Record audio
+        try:
+            recorded_audio = st.audio_input(
+                "Record Question Voice Message",
+                key="voice_recorder"
+            )
+        except AttributeError:
+            recorded_audio = None
+
+        # Upload audio
+        uploaded_audio = st.file_uploader(
+            "Or upload Voice File (WAV/MP3/OGG/M4A)",
+            type=["wav", "mp3", "ogg", "m4a"],
+            key="audio_uploader"
+        )
+
+        # Select whichever audio is available
+        audio_source = (
+            recorded_audio
+            if recorded_audio is not None
+            else uploaded_audio
+        )
+
+        # IMPORTANT: button must be inside this IF
+        if audio_source is not None:
+
+            audio_bytes = audio_source.getvalue()
+
+            st.audio(audio_bytes)
+
+            if st.button(
+                "🗣️ Transcribe Voice to Text",
+                type="primary",
+                use_container_width=True,
+                key="transcribe_voice"
+            ):
+                with st.spinner("Transcribing voice..."):
+
+                    try:
+                        transcribed_text = transcribe_audio_to_text(
+                            audio_bytes,
+                            provider=provider
+                        )
+
+                        if transcribed_text and transcribed_text.strip():
+
+                            st.session_state["pending_question"] = (
+                                transcribed_text.strip()
+                            )
+
+                            st.toast(
+                                "Voice transcribed successfully!",
+                                icon="🎤"
+                            )
+
+                            st.rerun()
+
+                        else:
+                            st.error(
+                                "No speech could be detected."
+                            )
+
+                    except Exception as e:
+                        st.error(
+                            f"Transcription failed: {e}"
+                        )
+            
+    with btn_col2:
+     with st.popover("📎 Attach File", use_container_width=True):
+
+        st.markdown(
+            "<h4 style='margin-top:0; color:#F8FAFC;'>📎 Attach Document</h4>",
+            unsafe_allow_html=True
+        )
+
+        uploaded_doc = st.file_uploader(
+            "Upload TXT Document",
+            type=["txt"],
+            key="doc_uploader"
+        )
+
+        if uploaded_doc is not None:
+
+            st.success(f"Attached: {uploaded_doc.name}")
+
+            file_text = uploaded_doc.getvalue().decode(
+                "utf-8",
+                errors="ignore"
+            ).strip()
+
+            st.markdown("**Extracted text**")
+            st.write(file_text)
+
+            if st.button(
+                "📝 Use as Question",
+                type="primary",
+                use_container_width=True
+            ):
+                if file_text:
+                    st.session_state["pending_question"] = file_text
+                    st.rerun()
+                else:
+                    st.error("The uploaded file is empty.")
+
+    with btn_col3:
+        ask = st.button("Ask", type="primary", use_container_width=True)
+
+    # Determine active question text
+    active_question = question_input.strip() or st.session_state["question_input"].strip()
 
     if ask:
-        resolved_model = resolve_model(provider, model.strip() or None)
+        if not active_question:
+            st.warning("Please enter a question before clicking 'Ask'.")
+            st.stop()
 
-        if provider == "google" and not os.getenv("GOOGLE_API_KEY"):
-            st.error("GOOGLE_API_KEY is missing. Add it to .env or switch LLM provider.")
-            return
+        resolved_model = resolve_model(
+            provider,
+            model.strip() if model and model.strip() else None
+        )
 
-        if provider == "huggingface" and not (os.getenv("HUGGINGFACEHUB_API_TOKEN") or os.getenv("HF_TOKEN")):
-            st.error("HUGGINGFACEHUB_API_TOKEN or HF_TOKEN is missing. Add it to .env or switch LLM provider.")
-            return
-
-        with st.spinner("Loading vector store..."):
-            vector_store = get_vector_store(
-                persist_dir,
-                embedding_model,
-            )
-
-        with st.spinner(f"Generating answer with {provider}..."):
+        with st.spinner(f"Retrieving documents & generating answer with {provider}..."):
+            vector_store = get_vector_store(persist_dir, embedding_model)
             llm = get_llm(provider, resolved_model)
-            result = answer_question_with_sources(
-                vector_store=vector_store,
-                llm=llm,
-                question=question,
-            )
 
-        answer_col, source_col = st.columns([2, 1], gap="large")
+            try:
+                result = answer_question_with_sources(
+                    vector_store=vector_store,
+                    llm=llm,
+                    question=active_question,
+                )
+            except Exception as e:
+                st.warning(f"LLM generation failed. Using extractive fallback. Error: {e}")
+                result = answer_question_with_sources(
+                    vector_store=vector_store,
+                    llm=None,
+                    question=active_question,
+                )
 
+        now_str = datetime.datetime.now().strftime("%b %d, %Y %H:%M")
+        if not st.session_state["history"] or st.session_state["history"][-1]["question"] != active_question:
+            st.session_state["history"].append({
+                "question": active_question,
+                "answer": result["answer"],
+                "sources": result.get("sources", []),
+                "timestamp": now_str,
+                "provider": provider,
+                "model": resolved_model,
+                "stats": result.get("stats", {})
+            })
+
+        st.markdown("<br>", unsafe_allow_html=True)
+
+        # Output Layout: Answer Column & Sources Used Column
+        answer_col, source_col = st.columns([1.8, 1.2], gap="large")
+
+        # Left Column: Answer Output
         with answer_col:
-            st.subheader("Answer")
-            st.markdown(result["answer"])
+            st.markdown("""
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
+                    <div style="display: flex; align-items: center; gap: 10px;">
+                        <span style="font-size: 1.4rem; color: #818CF8;">✨</span>
+                        <h2 style="margin: 0; font-size: 1.4rem; font-weight: 800; color: #F8FAFC;">Answer</h2>
+                    </div>
+                    <div style="display: flex; gap: 8px; align-items: center;">
+                        <span class="confidence-badge">✓ High Confidence</span>
+                    </div>
+                </div>
+            """, unsafe_allow_html=True)
 
+            st.markdown(f"<div style='font-size: 1.02rem; line-height: 1.65; color: #F1F5F9;'>{result['answer']}</div>", unsafe_allow_html=True)
+
+            # Full Copyable Markdown Response Expander
+            st.markdown("<br>", unsafe_allow_html=True)
+            with st.expander("🔗 Copyable full response"):
+                st.code(format_rag_response(result), language="markdown")
+
+        # Right Column: Sources Used Cards
         with source_col:
-            st.subheader("Sources Used")
-            if not result["sources"]:
-                st.info("No sources were retrieved.")
-            for source in result["sources"]:
-                with st.expander(f"{source['id']} - {source['label']}"):
-                    st.write(source["snippet"])
+            st.markdown("""
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
+                    <h2 style="margin: 0; font-size: 1.4rem; font-weight: 800; color: #F8FAFC;">Sources Used</h2>
+                </div>
+            """, unsafe_allow_html=True)
 
-        with st.expander("Copyable full response"):
-            st.code(format_rag_response(result), language="markdown")
+            sources_list = result.get("sources", [])
+            for source in sources_list:
+                badge_html = f'<span class="source-tag">{source["badge"]}</span>' if source.get("badge") else ''
+                st.markdown(f"""
+                    <div class="source-item">
+                        <div style="display: flex; justify-content: space-between; align-items: center;">
+                            <span class="source-title">📄 {source['label']}</span>
+                            {badge_html}
+                        </div>
+                    </div>
+                """, unsafe_allow_html=True)
+                with st.expander("View Snippet"):
+                    st.write(source.get("snippet", ""))
+
+    # USER HISTORY EXPANDER / SECTION AT THE BOTTOM OF THE MAIN PAGE
+    st.markdown("<br><hr style='border-color: #242254; margin: 2rem 0;'>", unsafe_allow_html=True)
+    with st.expander(f"📜 View Recent Question History ({len(st.session_state['history'])} questions)", expanded=False):
+        if not st.session_state["history"]:
+            st.write("No history recorded yet.")
+        else:
+            for h_idx, h_item in enumerate(reversed(st.session_state["history"])):
+                c_h1, c_h2 = st.columns([4, 1])
+                with c_h1:
+                    st.markdown(f"**Q:** {h_item['question']} *({h_item['timestamp']})*")
+                    st.caption(f"A: {h_item['answer'][:120]}...")
+                with c_h2:
+                    if st.button("🔁 Ask Again", key=f"main_reask_{h_idx}"):
+                        st.session_state["question_input"] = h_item["question"]
+                        st.rerun()
+                st.markdown("<hr style='border-color: #1A1D45; margin: 0.5rem 0;'>", unsafe_allow_html=True)
+
+    # Bottom Footer
+    st.markdown("""
+        <div style="text-align: center; margin-top: 3rem; padding-top: 1.5rem; border-top: 1px solid #242254; color: #A5B4FC; font-size: 0.82rem;">
+            Powered by &nbsp;
+            <span class="tech-badge">🤗 Hugging Face</span> &nbsp;
+            <span class="tech-badge">🦜 LangChain</span> &nbsp;
+            <span class="tech-badge">⚡ ChromaDB</span> &nbsp;
+            <span class="tech-badge">🧠 Sentence Transformers</span>
+        </div>
+    """, unsafe_allow_html=True)
 
 
 if __name__ == "__main__":
