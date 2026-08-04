@@ -4,9 +4,16 @@ import ssl
 import time
 import datetime
 import urllib.request
+import sys
 from pathlib import Path
 import streamlit as st
 from dotenv import load_dotenv
+
+# Resolve project-local imports and data independently of the directory from
+# which Streamlit was launched.
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Optional Image processing libraries
 try:
@@ -36,65 +43,17 @@ except ImportError:
     HAS_GENAI = False
 
 
-# Try importing from rag_chatbot; fallback gracefully to mock functions for UI preview if module is not found
-try:
-    from rag_chatbot import (
-        DEFAULT_HF_MODEL,
-        DEFAULT_OLLAMA_MODEL,
-        answer_question_with_sources,
-        build_llm,
-        build_or_load_vector_store,
-        format_rag_response,
-        resolve_model,
-        sync_repository,
-        list_github_files,
-    )
-except ImportError:
-    DEFAULT_HF_MODEL = "tiiuae/falcon-7b-instruct"
-    DEFAULT_OLLAMA_MODEL = "llama3"
-    
-    def resolve_model(provider, model):
-        if model and model.strip():
-            return model.strip()
-        if provider == "huggingface":
-            return DEFAULT_HF_MODEL
-        elif provider == "google":
-            return "gemini-2.5-flash"
-        elif provider == "ollama":
-            return DEFAULT_OLLAMA_MODEL
-        return "extractive"
-
-    def build_or_load_vector_store(persist_dir, embedding_model):
-        return "mock_vector_store"
-
-    def build_llm(provider, model):
-        return "mock_llm"
-
-    def sync_repository(department, vector_store, progress_callback=None):
-        if progress_callback:
-            progress_callback(0, 3, "Fetching GitHub files...")
-            time.sleep(0.3)
-            progress_callback(1, 3, "Processing GR documents...")
-            time.sleep(0.3)
-            progress_callback(2, 3, "Embedding into ChromaDB...")
-            time.sleep(0.3)
-        return {
-            "success": True,
-            "new_indexed": 12,
-            "updated": 3,
-            "skipped": 45,
-            "elapsed_time": 4.12
-        }
-
-    class MockCache:
-        def cache_clear(self):
-            pass
-            
-    list_github_files = MockCache()
-
-    def format_rag_response(result):
-        sources_str = "\n".join([f"- {s['label']} ({s['id']})" for s in result.get('sources', [])])
-        return f"# Answer\n\n{result.get('answer','')}\n\n## Sources Used\n{sources_str}"
+from rag_chatbot import (
+    DEFAULT_HF_MODEL,
+    DEFAULT_OLLAMA_MODEL,
+    answer_question_with_sources,
+    build_llm,
+    build_or_load_vector_store,
+    format_rag_response,
+    resolve_model,
+    sync_repository,
+    list_github_files,
+)
 
 
 # Page Configuration matching DOCVERSE Bluish-Purplish Theme
@@ -423,18 +382,6 @@ def transcribe_audio_to_text(audio_bytes, provider="huggingface"):
     if not audio_bytes:
         st.error("No audio data received.")
         return ""
-@st.cache_resource(show_spinner=False)
-def get_vector_store(persist_dir, embedding_model):
-    return build_or_load_vector_store(
-        persist_dir=persist_dir,
-        embedding_model=embedding_model,
-    )
-
-
-@st.cache_resource(show_spinner=False)
-def get_llm(provider, model):
-    return build_llm(provider, model)      
-
 def transcribe_audio_to_text(audio_bytes, provider="huggingface"):
     """Transcribe spoken voice audio into question text."""
 
@@ -524,7 +471,7 @@ def transcribe_audio_to_text(audio_bytes, provider="huggingface"):
 @st.cache_resource(show_spinner=False)
 def get_vector_store(persist_dir, embedding_model):
     return build_or_load_vector_store(
-        persist_dir=persist_dir,
+        persist_dir=str(PROJECT_ROOT / persist_dir),
         embedding_model=embedding_model,
     )
 
@@ -539,7 +486,7 @@ def get_llm(provider, model):
 
 
 def main():
-    load_dotenv()
+    load_dotenv(PROJECT_ROOT / ".env")
 
     # Session State initializations for Inputs & History
     if "question_input" not in st.session_state:
@@ -572,9 +519,30 @@ def main():
         st.session_state["active_nav"] = "Ask" if "Ask" in nav_choice else "History"
 
         persist_dir = "chroma_db_hf_google"
-        embedding_model = "Sentence-transformers/all-MiniLM-L6-v2"
-        provider = "huggingface"
-        model = DEFAULT_HF_MODEL
+        embedding_model = "sentence-transformers/all-MiniLM-L6-v2"
+
+        provider_labels = {
+            "huggingface": "Hugging Face",
+            "google": "Google Gemini",
+            "ollama": "Ollama (local)",
+            "extractive": "Extractive only (no LLM)",
+        }
+        provider = st.selectbox(
+            "LLM Provider",
+            options=list(provider_labels),
+            format_func=provider_labels.get,
+            index=0,
+            help="Choose how answers are generated from the retrieved Government Resolution passages.",
+        )
+        if provider == "extractive":
+            model = None
+            st.caption("Returns the retrieved passages without LLM generation.")
+        else:
+            model = st.text_input(
+                "Model",
+                value=resolve_model(provider, None) or "",
+                help="Provider-specific model name. Leave the default unless you have configured another model.",
+            )
 
         st.markdown("<hr style='border-color: #242254; margin: 1.2rem 0;'>", unsafe_allow_html=True)
         st.markdown("### Document Sync")
@@ -857,6 +825,16 @@ def main():
                     llm=None,
                     question=active_question,
                 )
+
+        if result.get("stats", {}).get("fallback_used"):
+            st.warning(
+                f"{provider_labels.get(provider, provider)} could not generate an answer. "
+                "Showing a source-grounded extractive response instead. "
+                "Check the provider credentials, model name, or local service."
+            )
+            error_detail = result.get("stats", {}).get("llm_error")
+            if error_detail:
+                st.caption(f"Provider diagnostic: {error_detail}")
 
         now_str = datetime.datetime.now().strftime("%b %d, %Y %H:%M")
         if not st.session_state["history"] or st.session_state["history"][-1]["question"] != active_question:

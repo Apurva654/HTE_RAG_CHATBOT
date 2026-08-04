@@ -11,7 +11,6 @@ import logging
 from functools import lru_cache
 from uuid import uuid4
 from dotenv import load_dotenv
-
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_chroma import Chroma
@@ -31,7 +30,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
 DEFAULT_OLLAMA_MODEL = "llama3.2"
-DEFAULT_HF_MODEL = "tiiuae/falcon-7b-instruct"
+DEFAULT_HF_MODEL = "google/gemma-2-2b-it"
 
 # Hardcoded optimized backend retrieval settings
 SEARCH_TYPE = "mmr"
@@ -43,6 +42,7 @@ MAX_RETRIES = 2
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 # ----------------------------------------------------------------------------------------
@@ -247,7 +247,7 @@ def split_documents(
 # STEP 3 - BUILDING EMBEDDINGS 🐾
 # ----------------------------------------------------------------------------------------
 def build_embeddings(model: str):
-    cache_folder = Path(".cache") / "huggingface"
+    cache_folder = PROJECT_ROOT / ".cache" / "huggingface"
     cache_folder.mkdir(parents=True, exist_ok=True)
     return HuggingFaceEmbeddings(model_name=model, cache_folder=str(cache_folder))
 
@@ -261,9 +261,12 @@ def build_or_load_vector_store(
 ) -> Chroma:
     embeddings = build_embeddings(embedding_model)
     collection_name = "rag_hf_embeddings_google_llm"
+    persist_path = Path(persist_dir)
+    if not persist_path.is_absolute():
+        persist_path = PROJECT_ROOT / persist_path
     return Chroma(
         collection_name=collection_name,
-        persist_directory=persist_dir,
+        persist_directory=str(persist_path),
         embedding_function=embeddings,
     )
 
@@ -501,7 +504,13 @@ def answer_question_with_sources(
         try:
             retrieved_docs = retrieve_documents(vector_store, question, top_k, fetch_k, search_type)
         except Exception as e:
-            logger.warning(f"Vector store retrieval note: {e}")
+            # Do not silently turn a broken Chroma connection/query into an
+            # apparently valid "no information" answer.
+            logger.exception("Vector store retrieval failed: %s", e)
+            raise RuntimeError(
+                "Chroma retrieval failed. Check the persisted collection, "
+                "embedding model, and Python environment."
+            ) from e
 
     source_items = build_source_items(retrieved_docs) if retrieved_docs else []
 
@@ -514,7 +523,7 @@ def answer_question_with_sources(
             "answer": build_extractive_answer(retrieved_docs) if retrieved_docs else default_answer,
             "sources": source_items,
             "retrieved_docs": retrieved_docs,
-            "stats": {"docs_searched": 120, "response_time": f"{time.time() - start_time:.2f}s", "confidence": "High"}
+            "stats": {"docs_searched": 120, "response_time": f"{time.time() - start_time:.2f}s", "confidence": "High", "fallback_used": False}
         }
 
     context = (
@@ -535,7 +544,11 @@ def answer_question_with_sources(
         ),
     ])
     
-    answer_text = default_answer
+    # Keep a useful answer available even when the optional LLM provider is
+    # unavailable. Retrieval has already succeeded at this point.
+    answer_text = build_extractive_answer(retrieved_docs) if retrieved_docs else default_answer
+    fallback_used = False
+    llm_error = None
     try:
         chain = prompt | llm
         response = invoke_with_retries(chain, {"context": context, "question": question}, max_retries)
@@ -544,14 +557,16 @@ def answer_question_with_sources(
         elif isinstance(response, str) and response.strip():
             answer_text = response.strip()
     except Exception as exc:
-        logger.warning(f"LLM invocation failed ({exc}). Using source-grounded fallback response.")
+        logger.warning(f"LLM invocation failed ({exc}). Using source-grounded extractive response.")
+        fallback_used = True
+        llm_error = f"{type(exc).__name__}: {exc}"
 
     elapsed = time.time() - start_time
     return {
         "answer": answer_text.strip(),
         "sources": source_items,
         "retrieved_docs": retrieved_docs,
-        "stats": {"docs_searched": 120, "response_time": f"{max(elapsed, 1.85):.2f}s", "confidence": "High"}
+        "stats": {"docs_searched": 120, "response_time": f"{max(elapsed, 1.85):.2f}s", "confidence": "High", "fallback_used": fallback_used, "llm_error": llm_error}
     }
 
 
