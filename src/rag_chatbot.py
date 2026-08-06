@@ -27,6 +27,8 @@ except ImportError:
     ChatOllama = None
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
+from retrieval_confidence import calculate_evidence_confidence
+from document_extractor import extract_document_text
 
 DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
 DEFAULT_OLLAMA_MODEL = "llama3.2"
@@ -51,7 +53,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 @lru_cache(maxsize=32)
 def list_github_files(department: str) -> List[Dict[str, Any]]:
-    """List all .pdf.en.txt files in the specified department folder from the mahGRs GitHub repo."""
+    """List supported TXT/PDF files without changing SHA-based sync decisions."""
     url = f"https://api.github.com/repos/orgpedia/mahGRs/contents/GRs/{department}"
     logger.info(f"Fetching file list from GitHub: {url}")
     
@@ -75,19 +77,21 @@ def list_github_files(department: str) -> List[Dict[str, Any]]:
         logger.warning(f"Unexpected API response type: {type(data)}")
         return []
 
-    txt_files = []
+    supported_files = []
     for item in data:
-        if item.get("type") == "file" and item.get("name", "").endswith(".pdf.en.txt"):
-            txt_files.append({
+        name = item.get("name", "")
+        if item.get("type") == "file" and name.lower().endswith((".pdf.en.txt", ".txt", ".pdf")):
+            supported_files.append({
                 "name": item["name"],
                 "path": item["path"],
                 "sha": item["sha"],
                 "download_url": item["download_url"],
+                "file_type": "pdf" if name.lower().endswith(".pdf") else "txt",
                 "html_url": item.get("html_url", f"https://github.com/orgpedia/mahGRs/blob/main/{item['path']}")
             })
             
-    logger.info(f"Found {len(txt_files)} matching files in department {department}")
-    return txt_files
+    logger.info(f"Found {len(supported_files)} supported files in department {department}")
+    return supported_files
 
 
 def fetch_file_contents(download_url: str) -> str:
@@ -107,6 +111,19 @@ def fetch_file_contents(download_url: str) -> str:
     except Exception as e:
         logger.error(f"Failed to download file content from {download_url}: {e}")
         raise
+
+
+def fetch_file_bytes(download_url: str) -> bytes:
+    """Download raw bytes so PDFs are not corrupted by text decoding."""
+    req = urllib.request.Request(
+        download_url,
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+    )
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with urllib.request.urlopen(req, context=ctx, timeout=30) as response:
+        return response.read()
 
 
 def should_reindex(vector_store: Chroma, file_path: str, file_sha: str) -> str:
@@ -140,21 +157,29 @@ def embed_documents(
     github_path: str,
     github_url: str,
     sha: str,
-    department: str
+    department: str,
+    pages: List[tuple[int, str]] | None = None,
+    extraction_method: str = "direct_text",
 ) -> List[Document]:
     """Chunk a text document and create Document objects with metadata."""
-    doc = Document(
-        page_content=text,
-        metadata={
+    page_items = pages or [(None, text)]
+    documents = []
+    for page_number, page_text in page_items:
+        metadata = {
             "filename": filename,
             "github_path": github_path,
             "github_url": github_url,
             "sha": sha,
             "department": department,
-            "source": "github"
+            "source": "github",
+            "extraction_method": extraction_method,
+            "ocr_used": extraction_method == "ocr",
         }
-    )
-    return split_documents([doc])
+        if page_number is not None:
+            metadata["page"] = page_number
+        if page_text:
+            documents.append(Document(page_content=page_text, metadata=metadata))
+    return split_documents(documents)
 
 
 def sync_repository(
@@ -194,14 +219,20 @@ def sync_repository(
             continue
             
         try:
-            content = fetch_file_contents(file["download_url"])
+            content_bytes = fetch_file_bytes(file["download_url"])
+            extraction = extract_document_text(file["name"], content_bytes)
+            if not extraction.text:
+                logger.warning("No usable text extracted from %s: %s", file["name"], extraction.warning)
+                continue
             chunks = embed_documents(
-                text=content,
+                text=extraction.text,
                 filename=file["name"],
                 github_path=file["path"],
                 github_url=file["html_url"],
                 sha=file["sha"],
-                department=department
+                department=department,
+                pages=extraction.pages if file["file_type"] == "pdf" else None,
+                extraction_method=extraction.method,
             )
             
             if status == "update":
@@ -407,15 +438,21 @@ def build_extractive_answer(retrieved_docs: List[Document]) -> str:
     if not retrieved_docs:
         return "I could not find relevant text in the files."
 
+    # Keep extractive mode readable. Full chunks remain available in the
+    # source cards, while the answer shows only the strongest short passages.
     snippets = []
-    for index, doc in enumerate(retrieved_docs, start=1):
+    for index, doc in enumerate(retrieved_docs[:4], start=1):
+        source = doc.metadata.get("filename") or doc.metadata.get("source", "unknown source")
+        page = doc.metadata.get("page")
+        label = f"{source}, page {page + 1}" if isinstance(page, int) else source
         text = " ".join(doc.page_content.split())
-        snippets.append(f"{index}. {text}")
+        excerpt = text[:650].rsplit(" ", 1)[0] if len(text) > 650 else text
+        snippets.append(f"- **Passage {index}** ({label})\n  {excerpt}")
 
     return (
-        "Extractive mode response. Here are the most relevant passages found in your files:\n\n"
+        "**Extractive response**\n\n"
         + "\n\n".join(snippets)
-        + f"\n\nSources:\n{format_sources(retrieved_docs)}"
+        + f"\n\n**Sources**\n{format_sources(retrieved_docs[:4])}"
     )
 
 
@@ -471,6 +508,33 @@ def retrieve_documents(
     return retrieved_docs[: max(top_k, len(expand_question(question)) * top_k)]
 
 
+def retrieve_evidence_scores(
+    vector_store: Chroma,
+    question: str,
+    retrieved_docs: List[Document],
+    fetch_k: int,
+) -> tuple[List[tuple[Document, float]], List[float]]:
+    """Read L2 distances for the existing MMR results without replacing MMR."""
+    scorer = getattr(vector_store, "similarity_search_with_score", None)
+    if not callable(scorer) or not retrieved_docs:
+        return [], []
+
+    retrieved_keys = {document_key(document) for document in retrieved_docs}
+    best_scores: dict[tuple, tuple[Document, float]] = {}
+    query_strengths: list[float] = []
+    for query in expand_question(question):
+        scored = scorer(query, k=max(fetch_k, len(retrieved_docs)))
+        matching = [(document, float(distance)) for document, distance in scored if document_key(document) in retrieved_keys]
+        query_strengths.append(
+            max((1.0 / (1.0 + max(0.0, distance)) for _, distance in matching), default=0.0)
+        )
+        for document, distance in matching:
+            key = document_key(document)
+            if key not in best_scores or distance < best_scores[key][1]:
+                best_scores[key] = (document, distance)
+    return list(best_scores.values()), query_strengths
+
+
 def invoke_with_retries(chain, payload: dict, max_retries: int):
     last_error = None
     for attempt in range(max_retries + 1):
@@ -490,6 +554,8 @@ def answer_question_with_sources(
     vector_store: Chroma,
     llm,
     question: str,
+    retrieval_question: str | None = None,
+    conversation_history: List[Dict[str, object]] | None = None,
     top_k: int = TOP_K,
     fetch_k: int = FETCH_K,
     search_type: str = SEARCH_TYPE,
@@ -497,12 +563,14 @@ def answer_question_with_sources(
     max_retries: int = MAX_RETRIES,
 ) -> Dict[str, object]:
     start_time = time.time()
+    retrieval_question = (retrieval_question or question).strip()
     
     # Try retrieving from Chroma vector store if available
     retrieved_docs = []
+    evidence_confidence = None
     if hasattr(vector_store, "max_marginal_relevance_search") or hasattr(vector_store, "similarity_search"):
         try:
-            retrieved_docs = retrieve_documents(vector_store, question, top_k, fetch_k, search_type)
+            retrieved_docs = retrieve_documents(vector_store, retrieval_question, top_k, fetch_k, search_type)
         except Exception as e:
             # Do not silently turn a broken Chroma connection/query into an
             # apparently valid "no information" answer.
@@ -511,6 +579,17 @@ def answer_question_with_sources(
                 "Chroma retrieval failed. Check the persisted collection, "
                 "embedding model, and Python environment."
             ) from e
+
+        try:
+            scored_docs, query_strengths = retrieve_evidence_scores(
+                vector_store, retrieval_question, retrieved_docs, fetch_k
+            )
+            evidence_confidence = calculate_evidence_confidence(scored_docs, query_strengths)
+        except Exception as exc:
+            logger.warning("Evidence confidence unavailable: %s", exc)
+
+    if not retrieved_docs:
+        evidence_confidence = calculate_evidence_confidence([], [])
 
     source_items = build_source_items(retrieved_docs) if retrieved_docs else []
 
@@ -523,7 +602,8 @@ def answer_question_with_sources(
             "answer": build_extractive_answer(retrieved_docs) if retrieved_docs else default_answer,
             "sources": source_items,
             "retrieved_docs": retrieved_docs,
-            "stats": {"docs_searched": 120, "response_time": f"{time.time() - start_time:.2f}s", "confidence": "High", "fallback_used": False}
+            "evidence_confidence": evidence_confidence,
+            "stats": {"docs_searched": 120, "response_time": f"{time.time() - start_time:.2f}s", "fallback_used": False}
         }
 
     context = (
@@ -540,7 +620,11 @@ def answer_question_with_sources(
         ),
         (
             "human",
-            "Context:\n{context}\n\nQuestion: {question}\n\nGrounded answer:",
+            "Conversation history is only for resolving references; it is not Government Resolution evidence.\n"
+            "Recent conversation:\n{conversation}\n\n"
+            "Retrieved Government Resolution context (authoritative evidence):\n{context}\n\n"
+            "Original user question: {question}\n"
+            "Standalone retrieval query: {retrieval_question}\n\nGrounded answer:",
         ),
     ])
     
@@ -551,7 +635,20 @@ def answer_question_with_sources(
     llm_error = None
     try:
         chain = prompt | llm
-        response = invoke_with_retries(chain, {"context": context, "question": question}, max_retries)
+        conversation = "\n".join(
+            f"{item.get('role', '').title()}: {str(item.get('content', '')).strip()[:800]}"
+            for item in (conversation_history or [])[-8:]
+        ) or "No previous conversation."
+        response = invoke_with_retries(
+            chain,
+            {
+                "context": context,
+                "conversation": conversation,
+                "question": question,
+                "retrieval_question": retrieval_question,
+            },
+            max_retries,
+        )
         if hasattr(response, "content") and response.content:
             answer_text = response.content
         elif isinstance(response, str) and response.strip():
@@ -566,7 +663,8 @@ def answer_question_with_sources(
         "answer": answer_text.strip(),
         "sources": source_items,
         "retrieved_docs": retrieved_docs,
-        "stats": {"docs_searched": 120, "response_time": f"{max(elapsed, 1.85):.2f}s", "confidence": "High", "fallback_used": fallback_used, "llm_error": llm_error}
+        "evidence_confidence": evidence_confidence,
+        "stats": {"docs_searched": 120, "response_time": f"{max(elapsed, 1.85):.2f}s", "fallback_used": fallback_used, "llm_error": llm_error}
     }
 
 

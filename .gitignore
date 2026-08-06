@@ -7,3 +7,4 @@ chroma_db/
 chroma_db*/
 .chroma/
 .cache/
+gr_saarthi.sqlite3

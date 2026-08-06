@@ -8,6 +8,28 @@ import sys
 from pathlib import Path
 import streamlit as st
 from dotenv import load_dotenv
+from auth_db import (
+    append_message,
+    authenticate_user,
+    create_conversation,
+    create_user,
+    delete_conversation,
+    get_conversation,
+    get_messages,
+    history_for_user,
+    init_db,
+    list_conversations,
+)
+from conversation_context import contextualize_question
+from document_extractor import DEFAULT_MAX_UPLOAD_BYTES, extract_document_text
+
+try:
+    from auth_db import get_recent_messages
+except ImportError:
+    # Compatibility for a Streamlit process that still has an older auth_db
+    # module loaded; get_messages already enforces conversation ownership.
+    def get_recent_messages(user_id, conversation_id, limit=8):
+        return get_messages(user_id, conversation_id)[-max(1, min(int(limit), 20)):]
 
 # Resolve project-local imports and data independently of the directory from
 # which Streamlit was launched.
@@ -485,19 +507,108 @@ def get_llm(provider, model):
     return build_llm(provider, model)
 
 
+def clear_user_session() -> None:
+    for key in (
+        "authenticated", "user_id", "username", "active_conversation_id",
+        "history", "question_input", "active_nav", "pending_question",
+        "nav_choice",
+        "last_result", "voice_recorder", "audio_uploader", "doc_uploader",
+        "login_username", "register_username",
+        "uploaded_document_signature", "uploaded_document_text",
+        "uploaded_document_method", "uploaded_document_warning",
+    ):
+        st.session_state.pop(key, None)
+    st.session_state["authenticated"] = False
+
+
+def render_authentication() -> None:
+    st.markdown("<div style='max-width:560px;margin:8vh auto 0;'>", unsafe_allow_html=True)
+    st.markdown("<h1 class='dashboard-title'>GR-SAARTHI</h1>", unsafe_allow_html=True)
+    st.markdown("<p class='dashboard-subtitle'>Secure access to Government Resolution Intelligence Assistant</p>", unsafe_allow_html=True)
+    login_tab, register_tab = st.tabs(["Login", "Register"])
+    with login_tab:
+        with st.form("login_form"):
+            username = st.text_input("Username", key="login_username")
+            password = st.text_input("Password", type="password")
+            submitted = st.form_submit_button("Login", type="primary", use_container_width=True)
+        if submitted:
+            if not username.strip() or not password:
+                st.error("Enter your username and password.")
+            else:
+                user = authenticate_user(username, password)
+                if user is None:
+                    st.error("Incorrect username or password.")
+                else:
+                    st.session_state["authenticated"] = True
+                    st.session_state["user_id"] = user["id"]
+                    st.session_state["username"] = user["username"]
+                    st.session_state["active_conversation_id"] = None
+                    st.session_state["history"] = history_for_user(user["id"])
+                    st.rerun()
+    with register_tab:
+        with st.form("register_form"):
+            new_username = st.text_input("Username", key="register_username")
+            new_password = st.text_input("Password", type="password")
+            confirm_password = st.text_input("Confirm Password", type="password")
+            submitted = st.form_submit_button("Create account", type="primary", use_container_width=True)
+        if submitted:
+            if not new_username.strip() or not new_password:
+                st.error("Username and password are required.")
+            elif new_password != confirm_password:
+                st.error("Passwords do not match.")
+            elif create_user(new_username, new_password) is None:
+                st.error("That username is already in use.")
+            else:
+                st.success("Account created. You can now log in.")
+    st.markdown("</div>", unsafe_allow_html=True)
+
+
 def main():
     load_dotenv(PROJECT_ROOT / ".env")
+    init_db()
+
+    if not st.session_state.get("authenticated", False):
+        render_authentication()
+        return
+
+    user_id = int(st.session_state["user_id"])
+    username = st.session_state["username"]
 
     # Session State initializations for Inputs & History
     if "question_input" not in st.session_state:
         st.session_state["question_input"] = ""
     if "active_nav" not in st.session_state:
         st.session_state["active_nav"] = "Ask"
-    if "history" not in st.session_state:
-        st.session_state["history"] = []
+    if "nav_choice" not in st.session_state:
+        st.session_state["nav_choice"] = "📌 Ask Question"
+    st.session_state["history"] = history_for_user(user_id)
 
     # Sidebar Navigation & Settings Panel
     with st.sidebar:
+        st.markdown(f"**Logged in as:** {username}")
+        if st.button("+ New Chat", use_container_width=True):
+            st.session_state["active_conversation_id"] = create_conversation(user_id)
+            st.session_state["question_input"] = ""
+            st.session_state["active_nav"] = "Ask"
+            st.session_state["nav_choice"] = "📌 Ask Question"
+            st.session_state["history"] = history_for_user(user_id)
+            st.rerun()
+        conversations = list_conversations(user_id)
+        st.markdown("### My Chats")
+        for conversation in conversations:
+            label = conversation["title"]
+            if len(label) > 32:
+                label = label[:32] + "..."
+            if st.button(label, key=f"conversation_{conversation['id']}", use_container_width=True):
+                if get_conversation(user_id, conversation["id"]):
+                    st.session_state["active_conversation_id"] = conversation["id"]
+                    st.session_state["active_nav"] = "Ask"
+                    st.session_state["nav_choice"] = "📌 Ask Question"
+                    st.rerun()
+        if st.button("Logout", use_container_width=True):
+            clear_user_session()
+            st.rerun()
+        st.markdown("<hr style='border-color: #242254; margin: 1.2rem 0;'>", unsafe_allow_html=True)
         # App Logo & Branding matching DOCVERSE Bluish-Purplish theme
         st.markdown("""
             <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 1.5rem; padding: 4px;">
@@ -513,7 +624,7 @@ def main():
         nav_choice = st.radio(
             "Navigation",
             ["📌 Ask Question", "📜 User History"],
-            index=0 if st.session_state["active_nav"] == "Ask" else 1,
+            key="nav_choice",
             label_visibility="collapsed"
         )
         st.session_state["active_nav"] = "Ask" if "Ask" in nav_choice else "History"
@@ -593,7 +704,7 @@ def main():
                 if len(q_short) > 26:
                     q_short = q_short[:26] + "..."
                 if st.button(f"💬 {q_short}", key=f"sb_hist_{h_idx}", use_container_width=True):
-                    st.session_state["question_input"] = h_item["question"]
+                    st.session_state["pending_question"] = h_item["question"]
                     st.session_state["active_nav"] = "Ask"
                     st.rerun()
 
@@ -628,7 +739,7 @@ def main():
                             st.write(f"• `{src['label']}` ({src['id']}) - {score_text}")
                     
                     if st.button(f"🔁 Ask this question again", key=f"reask_hist_{idx}"):
-                        st.session_state["question_input"] = item["question"]
+                        st.session_state["pending_question"] = item["question"]
                         st.session_state["active_nav"] = "Ask"
                         st.rerun()
         return
@@ -640,6 +751,15 @@ def main():
             <p class="dashboard-subtitle">Ask polished, source-grounded questions directly across Orgpedia GR documents synced from GitHub.</p>
         </div>
     """, unsafe_allow_html=True)
+
+    active_conversation_id = st.session_state.get("active_conversation_id")
+    if active_conversation_id:
+        st.markdown("### Current Conversation")
+        st.caption("Ask a follow-up below to continue this chat. Use + New Chat to start a separate topic.")
+        current_messages = get_recent_messages(user_id, int(active_conversation_id), limit=8)
+        for message in current_messages:
+            with st.chat_message(message["role"]):
+                st.markdown(message["content"])
 
     # Question Input Container Card
     st.markdown("""
@@ -755,31 +875,47 @@ def main():
                             f"Transcription failed: {e}"
                         )
             
-    with btn_col2:
-     with st.popover("📎 Attach File", use_container_width=True):
+     with btn_col2:
+      with st.popover("📎 Upload PDF / Image", use_container_width=True):
 
         st.markdown(
-            "<h4 style='margin-top:0; color:#F8FAFC;'>📎 Attach Document</h4>",
+            "<h4 style='margin-top:0; color:#F8FAFC;'>📎 Upload Document</h4>",
             unsafe_allow_html=True
         )
 
         uploaded_doc = st.file_uploader(
-            "Upload TXT Document",
-            type=["txt"],
+            "Choose TXT, PDF, PNG, or JPG",
+            type=["txt", "pdf", "png", "jpg", "jpeg"],
+            help="PDF text is extracted directly first; scanned PDFs use OCR when available.",
             key="doc_uploader"
         )
 
         if uploaded_doc is not None:
+            file_bytes = uploaded_doc.getvalue()
+            max_upload_size = int(os.getenv("MAX_UPLOAD_SIZE", str(DEFAULT_MAX_UPLOAD_BYTES)))
+            signature = f"{uploaded_doc.name}:{len(file_bytes)}"
+            if len(file_bytes) > max_upload_size:
+                st.error(f"This file is larger than the {max_upload_size // (1024 * 1024)} MB upload limit.")
+                file_text = ""
+            else:
+                if st.session_state.get("uploaded_document_signature") != signature:
+                    with st.spinner("Extracting document text..."):
+                        extraction = extract_document_text(uploaded_doc.name, file_bytes)
+                    st.session_state["uploaded_document_signature"] = signature
+                    st.session_state["uploaded_document_text"] = extraction.text
+                    st.session_state["uploaded_document_method"] = extraction.method
+                    st.session_state["uploaded_document_warning"] = extraction.warning or ""
+                file_text = st.session_state.get("uploaded_document_text", "")
 
             st.success(f"Attached: {uploaded_doc.name}")
-
-            file_text = uploaded_doc.getvalue().decode(
-                "utf-8",
-                errors="ignore"
-            ).strip()
-
-            st.markdown("**Extracted text**")
-            st.write(file_text)
+            method = st.session_state.get("uploaded_document_method", "unavailable")
+            st.caption(f"Extraction: {method.replace('_', ' ').title()}")
+            warning = st.session_state.get("uploaded_document_warning", "")
+            if warning:
+                st.warning(warning)
+            if file_text:
+                with st.expander("Extracted Text Preview"):
+                    st.write(file_text[:3000])
 
             if st.button(
                 "📝 Use as Question",
@@ -808,15 +944,31 @@ def main():
             model.strip() if model and model.strip() else None
         )
 
+        if not st.session_state.get("active_conversation_id"):
+            st.session_state["active_conversation_id"] = create_conversation(user_id, active_question)
+        conversation_id = int(st.session_state["active_conversation_id"])
+        if not get_conversation(user_id, conversation_id):
+            st.error("That conversation is no longer available.")
+            st.session_state["active_conversation_id"] = None
+            st.stop()
+
         with st.spinner(f"Retrieving documents & generating answer with {provider}..."):
             vector_store = get_vector_store(persist_dir, embedding_model)
             llm = get_llm(provider, resolved_model)
+            conversation_history = get_recent_messages(user_id, conversation_id, limit=8)
+            retrieval_question = contextualize_question(
+                active_question,
+                conversation_history,
+                llm=llm,
+            )
 
             try:
                 result = answer_question_with_sources(
                     vector_store=vector_store,
                     llm=llm,
                     question=active_question,
+                    retrieval_question=retrieval_question,
+                    conversation_history=conversation_history,
                 )
             except Exception as e:
                 st.warning(f"LLM generation failed. Using extractive fallback. Error: {e}")
@@ -824,6 +976,8 @@ def main():
                     vector_store=vector_store,
                     llm=None,
                     question=active_question,
+                    retrieval_question=retrieval_question,
+                    conversation_history=conversation_history,
                 )
 
         if result.get("stats", {}).get("fallback_used"):
@@ -836,6 +990,8 @@ def main():
             if error_detail:
                 st.caption(f"Provider diagnostic: {error_detail}")
 
+        append_message(user_id, conversation_id, "user", active_question)
+        append_message(user_id, conversation_id, "assistant", result["answer"])
         now_str = datetime.datetime.now().strftime("%b %d, %Y %H:%M")
         if not st.session_state["history"] or st.session_state["history"][-1]["question"] != active_question:
             st.session_state["history"].append({
@@ -853,19 +1009,47 @@ def main():
         # Output Layout: Answer Column & Sources Used Column
         answer_col, source_col = st.columns([1.8, 1.2], gap="large")
 
+        evidence_confidence = result.get("evidence_confidence") or {}
+        if evidence_confidence:
+            confidence_score = evidence_confidence.get("score", 0)
+            confidence_level = evidence_confidence.get("level", "Low")
+            confidence_color = {"High": "#34D399", "Medium": "#FBBF24", "Low": "#F87171"}.get(
+                confidence_level, "#94A3B8"
+            )
+            confidence_badge = (
+                f'<span class="confidence-badge" style="color:{confidence_color};border-color:{confidence_color};">'
+                f'Evidence Confidence: {confidence_score}% ({confidence_level})</span>'
+            )
+        else:
+            confidence_badge = '<span class="confidence-badge">Evidence Confidence unavailable</span>'
+
         # Left Column: Answer Output
         with answer_col:
-            st.markdown("""
+            st.markdown(f"""
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
                     <div style="display: flex; align-items: center; gap: 10px;">
                         <span style="font-size: 1.4rem; color: #818CF8;">✨</span>
                         <h2 style="margin: 0; font-size: 1.4rem; font-weight: 800; color: #F8FAFC;">Answer</h2>
                     </div>
                     <div style="display: flex; gap: 8px; align-items: center;">
-                        <span class="confidence-badge">✓ High Confidence</span>
+                        {confidence_badge}
                     </div>
                 </div>
             """, unsafe_allow_html=True)
+
+            if evidence_confidence:
+                with st.expander("Why this confidence?"):
+                    st.caption(evidence_confidence.get("reason", "Retrieval evidence was evaluated."))
+                    st.caption(
+                        f"{evidence_confidence.get('retrieved_chunks', 0)} scored chunks | "
+                        f"{evidence_confidence.get('unique_sources', 0)} unique source document(s) | "
+                        f"Score type: {evidence_confidence.get('score_type', 'retrieval distance')}"
+                    )
+                if evidence_confidence.get("level") == "Low":
+                    st.warning(
+                        "The available Government Resolution context provides limited evidence for this question. "
+                        "Please verify the cited source documents."
+                    )
 
             st.markdown(f"<div style='font-size: 1.02rem; line-height: 1.65; color: #F1F5F9;'>{result['answer']}</div>", unsafe_allow_html=True)
 
@@ -909,7 +1093,7 @@ def main():
                     st.caption(f"A: {h_item['answer'][:120]}...")
                 with c_h2:
                     if st.button("🔁 Ask Again", key=f"main_reask_{h_idx}"):
-                        st.session_state["question_input"] = h_item["question"]
+                        st.session_state["pending_question"] = h_item["question"]
                         st.rerun()
                 st.markdown("<hr style='border-color: #1A1D45; margin: 0.5rem 0;'>", unsafe_allow_html=True)
 

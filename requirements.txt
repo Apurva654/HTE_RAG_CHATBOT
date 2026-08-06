@@ -11,3 +11,7 @@ chromadb>=0.5.5
 pypdf>=4.3.1
 python-dotenv>=1.0.1
 SpeechRecognition>=3.10.4
+argon2-cffi>=23.1.0
+Pillow>=10.0.0
+pytesseract>=0.3.13
+PyMuPDF>=1.24.0
