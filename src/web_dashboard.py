@@ -22,6 +22,7 @@ from auth_db import (
 )
 from conversation_context import contextualize_question
 from document_extractor import DEFAULT_MAX_UPLOAD_BYTES, extract_document_text
+from gr_verifier import OFFICIAL_GR_PORTAL, complete_human_verification, verify_documents
 
 try:
     from auth_db import get_recent_messages
@@ -36,6 +37,16 @@ except ImportError:
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(Path(__file__).resolve().parent) not in sys.path:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+
+def format_verification_time(value: str | None) -> str:
+    if not value:
+        return ""
+    try:
+        parsed = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return parsed.astimezone().strftime("%d %b %Y, %I:%M %p")
+    except (TypeError, ValueError):
+        return str(value)
 
 # Optional Image processing libraries
 try:
@@ -516,6 +527,7 @@ def clear_user_session() -> None:
         "login_username", "register_username",
         "uploaded_document_signature", "uploaded_document_text",
         "uploaded_document_method", "uploaded_document_warning",
+        "verification_results",
     ):
         st.session_state.pop(key, None)
     st.session_state["authenticated"] = False
@@ -561,6 +573,58 @@ def render_authentication() -> None:
             else:
                 st.success("Account created. You can now log in.")
     st.markdown("</div>", unsafe_allow_html=True)
+
+
+def render_human_verification_workflow(verification_results):
+    pending = [item for item in verification_results if item.get("status") == "HUMAN_VERIFICATION_REQUIRED"]
+    if not pending:
+        return
+    st.markdown("### Human Verification Required")
+    st.info(
+        "The official Maharashtra Government portal requires human CAPTCHA interaction. "
+        "Open the official portal directly, complete the CAPTCHA there, locate the GR, "
+        "then enter the official record details below. GR-SAARTHI never receives or submits CAPTCHA data."
+    )
+    for index, item in enumerate(verification_results):
+        if item.get("status") != "HUMAN_VERIFICATION_REQUIRED":
+            continue
+        label = item.get("original_pdf") or item.get("filename") or item.get("document_id", "Unknown GR")
+        st.markdown(f"**{label}**")
+        st.link_button("Open Official Maharashtra GR Portal", OFFICIAL_GR_PORTAL, key=f"open_official_gr_{index}")
+        with st.form(f"human_verify_form_{index}", clear_on_submit=False):
+            reference = st.text_input(
+                "Official Reference / संकेतांक",
+                value=item.get("reference") or item.get("reference_candidate") or "",
+                key=f"official_reference_{index}",
+            )
+            department = st.text_input(
+                "Official GR Department",
+                value=item.get("department", ""),
+                key=f"official_department_{index}",
+            )
+            official_date = st.text_input("Official GR Date", key=f"official_date_{index}")
+            title = st.text_input("Official GR Title", key=f"official_title_{index}")
+            official_url = st.text_input(
+                "Official GR URL (optional; Maharashtra Government domain only)",
+                key=f"official_url_{index}",
+            )
+            submitted = st.form_submit_button("Continue Verification", type="primary")
+        if submitted:
+            try:
+                result = complete_human_verification(item, {
+                    "official_reference": reference,
+                    "official_department": department,
+                    "official_date": official_date,
+                    "official_title": title,
+                    "official_url": official_url,
+                })
+                verification_results[index] = result
+                st.session_state["verification_results"] = verification_results
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception as exc:
+                st.error(f"Human verification could not be saved safely: {type(exc).__name__}")
 
 
 def main():
@@ -980,6 +1044,22 @@ def main():
                     conversation_history=conversation_history,
                 )
 
+        # Verification is deliberately after retrieval/answer generation. It
+        # is cache-first and fail-safe, so the RAG answer never depends on it.
+        try:
+            result["verification"] = verify_documents(result.get("retrieved_docs", []))
+            verification_by_id = {
+                item.get("document_id"): item for item in result["verification"]
+            }
+            for source in result.get("sources", []):
+                item = verification_by_id.get(source.get("document_id"))
+                if item:
+                    source["verification_status"] = item.get("status")
+        except Exception as exc:
+            result["verification"] = []
+            st.caption(f"Official verification unavailable: {type(exc).__name__}")
+        st.session_state["verification_results"] = result.get("verification", [])
+
         if result.get("stats", {}).get("fallback_used"):
             st.warning(
                 f"{provider_labels.get(provider, provider)} could not generate an answer. "
@@ -1053,6 +1133,52 @@ def main():
 
             st.markdown(f"<div style='font-size: 1.02rem; line-height: 1.65; color: #F1F5F9;'>{result['answer']}</div>", unsafe_allow_html=True)
 
+            verification_results = result.get("verification", [])
+            if verification_results:
+                st.markdown("### GR Verification")
+                counts = {}
+                for verification in verification_results:
+                    status = verification.get("status", "VERIFICATION_ERROR")
+                    counts[status] = counts.get(status, 0) + 1
+                summary = []
+                if counts.get("VERIFIED"):
+                    summary.append(f"🟢 {counts['VERIFIED']} Officially Verified")
+                unavailable = counts.get("VERIFICATION_UNAVAILABLE_OFFICIAL_LOOKUP", 0) + counts.get("VERIFICATION_UNAVAILABLE", 0)
+                if unavailable:
+                    summary.append(f"⚪ {unavailable} Official lookup unavailable")
+                if counts.get("VERIFICATION_UNAVAILABLE_OFFLINE"):
+                    summary.append(f"⚪ {counts['VERIFICATION_UNAVAILABLE_OFFLINE']} Unavailable offline")
+                if counts.get("UNVERIFIED"):
+                    summary.append(f"🟡 {counts['UNVERIFIED']} Unverified")
+                if counts.get("MISMATCH"):
+                    summary.append(f"🔴 {counts['MISMATCH']} Mismatch")
+                if counts.get("STALE_VERIFICATION"):
+                    summary.append(f"🟠 {counts['STALE_VERIFICATION']} Stale")
+                if counts.get("HUMAN_VERIFICATION_REQUIRED"):
+                    summary.append(f"🟡 {counts['HUMAN_VERIFICATION_REQUIRED']} Require human verification")
+                st.write("  |  ".join(summary))
+                st.caption(f"{len(verification_results)} unique source GR(s) retrieved. Evidence Confidence is separate. Ollama selection does not disable verification.")
+                with st.expander("Source verification details"):
+                    for verification in verification_results:
+                        status = verification.get("status", "VERIFICATION_ERROR")
+                        icon = {"VERIFIED": "🟢", "UNVERIFIED": "🟡", "MISMATCH": "🔴",
+                                "STALE_VERIFICATION": "🟠", "VERIFICATION_UNAVAILABLE_OFFLINE": "⚪",
+                                "VERIFICATION_UNAVAILABLE_OFFICIAL_LOOKUP": "⚪",
+                                "VERIFICATION_UNAVAILABLE": "⚪", "VERIFICATION_ERROR": "⚠️",
+                                "HUMAN_VERIFICATION_REQUIRED": "🟡"}.get(status, "⚪")
+                        label = verification.get("original_pdf") or verification.get("filename") or verification.get("document_id", "Unknown document")
+                        st.markdown(f"**{icon} {label} — {status.replace('_', ' ')}**")
+                        if verification.get("message"):
+                            st.caption(verification["message"])
+                        timestamp = verification.get("verified_at") or verification.get("last_checked_at")
+                        if timestamp:
+                            prefix = "Previously verified" if verification.get("from_cache") and status == "VERIFIED" else (
+                                "Verified" if status == "VERIFIED" else "Last verification attempt"
+                            )
+                            st.caption(f"{prefix}: {format_verification_time(timestamp)}")
+                        if verification.get("official_url"):
+                            st.link_button("View Official GR", verification["official_url"])
+
             # Full Copyable Markdown Response Expander
             st.markdown("<br>", unsafe_allow_html=True)
             with st.expander("🔗 Copyable full response"):
@@ -1069,16 +1195,25 @@ def main():
             sources_list = result.get("sources", [])
             for source in sources_list:
                 badge_html = f'<span class="source-tag">{source["badge"]}</span>' if source.get("badge") else ''
+                verification_status = source.get("verification_status")
+                verification_html = (
+                    f'<span class="source-tag">{verification_status.replace("_", " ")}</span>'
+                    if verification_status else ''
+                )
                 st.markdown(f"""
                     <div class="source-item">
                         <div style="display: flex; justify-content: space-between; align-items: center;">
                             <span class="source-title">📄 {source['label']}</span>
-                            {badge_html}
+                            <span>{badge_html} {verification_html}</span>
                         </div>
                     </div>
                 """, unsafe_allow_html=True)
                 with st.expander("View Snippet"):
                     st.write(source.get("snippet", ""))
+
+    # Keep the optional human workflow available after Streamlit reruns caused
+    # by form submission, without blocking or resetting the current chat.
+    render_human_verification_workflow(st.session_state.get("verification_results", []))
 
     # USER HISTORY EXPANDER / SECTION AT THE BOTTOM OF THE MAIN PAGE
     st.markdown("<br><hr style='border-color: #242254; margin: 2rem 0;'>", unsafe_allow_html=True)

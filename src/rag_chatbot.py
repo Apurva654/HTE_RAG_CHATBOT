@@ -422,6 +422,8 @@ def build_source_items(documents: List[Document]) -> List[Dict[str, str]]:
             {
                 "id": f"S{index}",
                 "label": label,
+                "document_id": str(doc.metadata.get("github_path") or source),
+                "document_sha": str(doc.metadata.get("sha") or ""),
                 "score": f"{max(98 - (index - 1) * 3, 85)}% match",
                 "badge": "⭐ Most Relevant" if index == 1 else None,
                 "snippet": text[:700],
@@ -671,7 +673,12 @@ def answer_question_with_sources(
 def format_rag_response(result: Dict[str, object]) -> str:
     sources_list = result.get("sources", [])
     source_lines = "\n".join(f"- {s['label']} ({s['id']})" for s in sources_list)
-    return f"# Answer\n\n{result.get('answer', '')}\n\n## Sources Used\n{source_lines}"
+    verification_lines = "\n".join(
+        f"- {item.get('filename') or item.get('document_id', 'Unknown')}: {item.get('status', 'UNKNOWN')}"
+        for item in (result.get("verification", []) or [])
+    )
+    verification_section = f"\n\n## GR Verification\n{verification_lines}" if verification_lines else ""
+    return f"# Answer\n\n{result.get('answer', '')}\n\n## Sources Used\n{source_lines}{verification_section}"
 
 
 def answer_question(
