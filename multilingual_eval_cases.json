@@ -1,0 +1,51 @@
+[
+  {
+    "question": "What happened to Dr. Sanjay Dambhare's appointment and joining deadline?",
+    "question_language": "en",
+    "expected_document": "201710161112394708.pdf.en.txt",
+    "expected_document_language": "en",
+    "category": "A: English question to English GR"
+  },
+  {
+    "question": "What honorarium and travel allowance are paid to committee members?",
+    "question_language": "en",
+    "expected_document": "201710261617433808.pdf.en.txt",
+    "expected_document_language": "en",
+    "category": "A: English question to English GR"
+  },
+  {
+    "question": "Which Government Resolution discusses extension of temporary posts?",
+    "question_language": "en",
+    "expected_document": "201710131542059108.pdf.en.txt",
+    "expected_document_language": "en",
+    "category": "A: English question to English GR"
+  },
+  {
+    "question": "विद्यार्थ्यांना आर्थिक सहाय्य देण्याबाबत कोणत्या शासन निर्णयामध्ये उल्लेख आहे?",
+    "question_language": "mr",
+    "expected_document": null,
+    "expected_document_language": null,
+    "category": "B/C: Marathi query; expected GR not present in current corpus"
+  },
+  {
+    "question": "डॉ. संजय डंभारे यांच्या नियुक्तीबाबत काय झाले आणि रुजू होण्याची मुदत काय होती?",
+    "question_language": "mr",
+    "expected_document": "201710161112394708.pdf.en.txt",
+    "expected_document_language": "en",
+    "category": "C: Marathi question to English GR"
+  },
+  {
+    "question": "What happened to Dr. Sanjay Dambhare's appointment?",
+    "question_language": "en",
+    "expected_document": "201710161112394708.pdf.mr.txt",
+    "expected_document_language": "mr",
+    "category": "D: English question to Marathi GR"
+  },
+  {
+    "question": "Engineering students साठी या GR मध्ये कोणती financial assistance आहे?",
+    "question_language": "mixed",
+    "expected_document": null,
+    "expected_document_language": null,
+    "category": "E: Marathi-English mixed; expected GR not present in current corpus"
+  }
+]

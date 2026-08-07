@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import json
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -64,10 +65,34 @@ def init_db() -> None:
                 created_at TEXT NOT NULL,
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             );
+            CREATE TABLE IF NOT EXISTS response_feedback (
+                feedback_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                conversation_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                rating TEXT NOT NULL CHECK (rating IN ('helpful', 'not_helpful')),
+                reason TEXT,
+                comment TEXT,
+                question TEXT,
+                provider TEXT,
+                model TEXT,
+                response_language TEXT,
+                retrieval_relevance REAL,
+                answer_support_status TEXT,
+                source_document_ids TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE (user_id, message_id),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE,
+                FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+            );
             CREATE INDEX IF NOT EXISTS idx_conversations_user_updated
                 ON conversations(user_id, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_conversation
                 ON messages(conversation_id, id);
+            CREATE INDEX IF NOT EXISTS idx_feedback_conversation
+                ON response_feedback(user_id, conversation_id, message_id);
             """
         )
 
@@ -165,11 +190,15 @@ def get_recent_messages(user_id: int, conversation_id: int, limit: int = 8) -> l
 
 
 def append_message(user_id: int, conversation_id: int, role: str, content: str) -> bool:
+    return append_message_with_id(user_id, conversation_id, role, content) is not None
+
+
+def append_message_with_id(user_id: int, conversation_id: int, role: str, content: str) -> int | None:
     if role not in {"user", "assistant"} or not content or not get_conversation(user_id, conversation_id):
-        return False
+        return None
     timestamp = _now()
     with _connection() as connection:
-        connection.execute(
+        cursor = connection.execute(
             "INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, ?, ?, ?)",
             (conversation_id, role, content, timestamp),
         )
@@ -177,7 +206,95 @@ def append_message(user_id: int, conversation_id: int, role: str, content: str) 
             "UPDATE conversations SET updated_at = ? WHERE id = ? AND user_id = ?",
             (timestamp, conversation_id, user_id),
         )
-    return True
+    return int(cursor.lastrowid)
+
+
+def get_feedback(user_id: int, message_id: int) -> dict[str, Any] | None:
+    with _connection() as connection:
+        row = connection.execute(
+            "SELECT * FROM response_feedback WHERE user_id = ? AND message_id = ?",
+            (user_id, message_id),
+        ).fetchone()
+    if not row:
+        return None
+    feedback = dict(row)
+    try:
+        feedback["reasons"] = json.loads(feedback.get("reason") or "[]")
+    except (TypeError, json.JSONDecodeError):
+        feedback["reasons"] = [feedback["reason"]] if feedback.get("reason") else []
+    try:
+        feedback["source_document_ids"] = json.loads(feedback.get("source_document_ids") or "[]")
+    except (TypeError, json.JSONDecodeError):
+        feedback["source_document_ids"] = []
+    return feedback
+
+
+def get_feedback_for_messages(user_id: int, message_ids: list[int]) -> dict[int, dict[str, Any]]:
+    safe_ids = [int(item) for item in message_ids if item is not None]
+    if not safe_ids:
+        return {}
+    placeholders = ",".join("?" for _ in safe_ids)
+    with _connection() as connection:
+        rows = connection.execute(
+            f"SELECT * FROM response_feedback WHERE user_id = ? AND message_id IN ({placeholders})",
+            [user_id, *safe_ids],
+        ).fetchall()
+    return {int(row["message_id"]): get_feedback(user_id, int(row["message_id"])) for row in rows}
+
+
+def save_response_feedback(
+    user_id: int,
+    conversation_id: int,
+    message_id: int,
+    rating: str,
+    reasons: list[str] | None = None,
+    comment: str = "",
+    question: str = "",
+    provider: str = "",
+    model: str = "",
+    response_language: str = "en",
+    retrieval_relevance: float | None = None,
+    answer_support_status: str = "",
+    source_document_ids: list[str] | None = None,
+) -> dict[str, Any] | None:
+    if rating not in {"helpful", "not_helpful"}:
+        raise ValueError("Unsupported feedback rating")
+    if not get_conversation(user_id, conversation_id):
+        return None
+    with _connection() as connection:
+        message = connection.execute(
+            """SELECT m.id FROM messages m
+               JOIN conversations c ON c.id = m.conversation_id
+               WHERE m.id = ? AND m.conversation_id = ?
+                 AND c.user_id = ? AND m.role = 'assistant'""",
+            (message_id, conversation_id, user_id),
+        ).fetchone()
+    if not message:
+        return None
+    timestamp = _now()
+    reason_json = json.dumps(reasons or [], ensure_ascii=False)
+    source_json = json.dumps(source_document_ids or [], ensure_ascii=False)
+    with _connection() as connection:
+        connection.execute(
+            """INSERT INTO response_feedback
+            (user_id, conversation_id, message_id, rating, reason, comment, question,
+             provider, model, response_language, retrieval_relevance,
+             answer_support_status, source_document_ids, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, message_id) DO UPDATE SET
+                conversation_id=excluded.conversation_id, rating=excluded.rating,
+                reason=excluded.reason, comment=excluded.comment, question=excluded.question,
+                provider=excluded.provider, model=excluded.model,
+                response_language=excluded.response_language,
+                retrieval_relevance=excluded.retrieval_relevance,
+                answer_support_status=excluded.answer_support_status,
+                source_document_ids=excluded.source_document_ids,
+                updated_at=excluded.updated_at""",
+            (user_id, conversation_id, message_id, rating, reason_json, comment.strip(), question,
+             provider, model, response_language, retrieval_relevance, answer_support_status,
+             source_json, timestamp, timestamp),
+        )
+    return get_feedback(user_id, message_id)
 
 
 def rename_conversation(user_id: int, conversation_id: int, title: str) -> bool:

@@ -7,6 +7,7 @@ signal describing how strong and diverse the retrieved evidence appears.
 from __future__ import annotations
 
 from typing import Any, Iterable
+import re
 
 
 RETRIEVAL_WEIGHT = 0.55
@@ -109,3 +110,34 @@ def calculate_evidence_confidence(
         "score_type": "L2 distance (lower is better)",
         "reason": reason,
     }
+
+
+def assess_answer_support(answer: str, confidence: dict[str, Any] | None) -> dict[str, Any]:
+    """Annotate retrieval confidence without pretending it measures answer accuracy.
+
+    The answer text is only used for a conservative insufficient-evidence
+    presentation rule. It does not create a probability or override the
+    grounded answer.
+    """
+    result = dict(confidence or {})
+    text = re.sub(r"\s+", " ", str(answer or "")).strip().casefold()
+    insufficient_signals = (
+        "could not find sufficient information",
+        "no sufficient information",
+        "i do not know based on the files",
+        "no specific gr",
+        "sufficient information was not found",
+        "पुरेशी माहिती सापडली नाही",
+        "पुरेशी माहिती उपलब्ध नाही",
+        "माहिती आढळली नाही",
+    )
+    insufficient = any(signal in text for signal in insufficient_signals)
+    result["answer_support"] = "Insufficient Evidence" if insufficient else "Evidence Present"
+    result["answer_support_reason"] = (
+        "The generated response explicitly reported that the retrieved context was insufficient."
+        if insufficient else
+        "The generated response did not trigger the conservative insufficient-evidence rule."
+    )
+    if insufficient:
+        result["reason"] = (result.get("reason", "") + " Answer support is insufficient; retrieval relevance is shown separately.").strip()
+    return result

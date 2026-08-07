@@ -10,6 +10,7 @@ import streamlit as st
 from dotenv import load_dotenv
 from auth_db import (
     append_message,
+    append_message_with_id,
     authenticate_user,
     create_conversation,
     create_user,
@@ -19,10 +20,14 @@ from auth_db import (
     history_for_user,
     init_db,
     list_conversations,
+    get_feedback,
+    get_feedback_for_messages,
+    save_response_feedback,
 )
 from conversation_context import contextualize_question
 from document_extractor import DEFAULT_MAX_UPLOAD_BYTES, extract_document_text
 from gr_verifier import OFFICIAL_GR_PORTAL, complete_human_verification, verify_documents
+from ui_translations import normalize_ui_language, t
 
 try:
     from auth_db import get_recent_messages
@@ -96,6 +101,11 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded"
 )
+
+if "theme" not in st.session_state:
+    st.session_state["theme"] = "dark"
+if st.session_state.get("theme_selector") in {"dark", "light"}:
+    st.session_state["theme"] = st.session_state["theme_selector"]
 
 # Custom Bluish-Purplish Modern UI Design System with Fix for Material Icon Text Overlap
 st.markdown("""
@@ -367,6 +377,36 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
+# Keep the existing dark theme above unchanged. This small override layer
+# supplies readable light-mode colors for the same components.
+if st.session_state["theme"] == "light":
+    st.markdown("""
+<style>
+    .stApp { background: #F7F9FC !important; color: #172033 !important; }
+    section[data-testid="stSidebar"] { background: #FFFFFF !important; border-right-color: #D9E1EE !important; box-shadow: 5px 0 25px rgba(30, 64, 120, 0.08) !important; }
+    section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h1,
+    section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h2,
+    section[data-testid="stSidebar"] [data-testid="stMarkdownContainer"] h3 { color: #172033 !important; }
+    div[data-testid="stMarkdownContainer"], div[data-testid="stMarkdownContainer"] p,
+    div[data-testid="stMarkdownContainer"] li, div[data-testid="stCaptionContainer"] { color: #334155 !important; }
+    div[data-testid="stTextInput"] input, div[data-testid="stSelectbox"] div[role="combobox"],
+    div[data-testid="stTextArea"] textarea { background: #FFFFFF !important; color: #172033 !important; border-color: #C7D2E3 !important; box-shadow: none !important; }
+    label[data-testid="stWidgetLabel"] p { color: #4338CA !important; }
+    div.stButton > button, div[data-testid="stPopover"] > button { background: #FFFFFF !important; color: #253047 !important; border-color: #C7D2E3 !important; }
+    div.stButton > button:hover, div[data-testid="stPopover"] > button:hover { background: #EEF2FF !important; color: #1E1B4B !important; border-color: #6366F1 !important; }
+    div.stButton > button[kind="primary"] { color: #FFFFFF !important; }
+    div[data-testid="stExpander"], .source-item, div[data-testid="stChatMessage"] { background: #FFFFFF !important; border-color: #D9E1EE !important; }
+    div[data-testid="stExpander"] details summary, .source-title { color: #172033 !important; }
+    .source-tag { color: #6D28D9 !important; background: #F3E8FF !important; border-color: #D8B4FE !important; }
+    .tech-badge { background: #F8FAFC !important; border-color: #D9E1EE !important; color: #3730A3 !important; }
+    .dashboard-subtitle { color: #64748B !important; }
+    div[data-testid="stMarkdownContainer"] [style*="#F8FAFC"],
+    div[data-testid="stMarkdownContainer"] [style*="#F1F5F9"],
+    div[data-testid="stMarkdownContainer"] [style*="#E2E8F0"] { color: #172033 !important; }
+    section[data-testid="stSidebar"] hr { border-color: #D9E1EE !important; }
+</style>
+""", unsafe_allow_html=True)
+
 
 # Helper Functions for Image & Voice Input Transcriptions
 def extract_text_from_image(image_file, provider="huggingface"):
@@ -415,7 +455,7 @@ def transcribe_audio_to_text(audio_bytes, provider="huggingface"):
     if not audio_bytes:
         st.error("No audio data received.")
         return ""
-def transcribe_audio_to_text(audio_bytes, provider="huggingface"):
+def transcribe_audio_to_text(audio_bytes, provider="huggingface", language="en"):
     """Transcribe spoken voice audio into question text."""
 
     if not audio_bytes:
@@ -469,7 +509,7 @@ def transcribe_audio_to_text(audio_bytes, provider="huggingface"):
 
             text = recognizer.recognize_google(
                 audio_data,
-                language="en-IN"
+                language="mr-IN" if language == "mr" else "en-IN"
             )
 
             if text and text.strip():
@@ -502,11 +542,34 @@ def transcribe_audio_to_text(audio_bytes, provider="huggingface"):
 # ==========================================================
 
 @st.cache_resource(show_spinner=False)
-def get_vector_store(persist_dir, embedding_model):
+def get_vector_store(persist_dir, embedding_model, collection_name="rag_hf_embeddings_google_llm"):
     return build_or_load_vector_store(
         persist_dir=str(PROJECT_ROOT / persist_dir),
         embedding_model=embedding_model,
+        collection_name=collection_name,
     )
+
+
+def get_active_vector_store(persist_dir, embedding_model, collection_name, language):
+    """Load the requested store, safely falling back to production if needed."""
+    try:
+        store = get_vector_store(persist_dir, embedding_model, collection_name)
+        if language == "mr" and collection_name == "rag_multilingual_test":
+            if store._collection.count() == 0:
+                raise RuntimeError("the multilingual test collection is empty")
+        return store
+    except Exception as exc:
+        if language != "mr" or collection_name != "rag_multilingual_test":
+            raise
+        st.warning(
+            "बहुभाषिक चाचणी संग्रह उपलब्ध नसल्यामुळे production English retrieval वापरले जात आहे. "
+            f"कारण: {exc}"
+        )
+        return get_vector_store(
+            "chroma_db_hf_google",
+            "sentence-transformers/all-MiniLM-L6-v2",
+            "rag_hf_embeddings_google_llm",
+        )
 
 
 # ==========================================================
@@ -516,6 +579,105 @@ def get_vector_store(persist_dir, embedding_model):
 @st.cache_resource(show_spinner=False)
 def get_llm(provider, model):
     return build_llm(provider, model)
+
+
+FEEDBACK_REASONS = (
+    ("wrong_gr", "feedback_wrong_gr"),
+    ("incomplete", "feedback_incomplete"),
+    ("incorrect", "feedback_incorrect"),
+    ("bad_source", "feedback_bad_source"),
+    ("wrong_language", "feedback_wrong_language"),
+    ("other", "feedback_other"),
+)
+
+
+def render_response_feedback(
+    user_id: int,
+    conversation_id: int,
+    message_id: int,
+    question: str,
+    language: str,
+    provider: str = "",
+    model: str = "",
+    evidence_confidence: dict | None = None,
+    sources: list[dict] | None = None,
+) -> None:
+    """Render and persist feedback for exactly one assistant message."""
+    existing = get_feedback(user_id, message_id)
+    state_key = f"feedback_negative_{conversation_id}_{message_id}"
+    selected_key = f"feedback_selected_{conversation_id}_{message_id}"
+    selected_rating = st.session_state.get(selected_key) or (existing or {}).get("rating")
+
+    st.caption(t("feedback_question", language))
+    helpful_col, not_helpful_col = st.columns(2)
+    with helpful_col:
+        if st.button(
+            f"👍 {t('feedback_helpful', language)}{' ✓' if selected_rating == 'helpful' else ''}",
+            key=f"feedback_helpful_{conversation_id}_{message_id}",
+            type="primary" if selected_rating == "helpful" else "secondary",
+            use_container_width=True,
+        ):
+            save_response_feedback(
+                user_id, conversation_id, message_id, "helpful",
+                question=question, provider=provider, model=model,
+                response_language=language,
+                retrieval_relevance=(evidence_confidence or {}).get("score"),
+                answer_support_status=(evidence_confidence or {}).get("answer_support", ""),
+                source_document_ids=[str(item.get("document_id") or item.get("id") or item.get("label")) for item in (sources or [])],
+            )
+            st.session_state[selected_key] = "helpful"
+            st.session_state[state_key] = False
+            st.success(t("feedback_saved", language))
+    with not_helpful_col:
+        if st.button(
+            f"👎 {t('feedback_not_helpful', language)}{' ✓' if selected_rating == 'not_helpful' else ''}",
+            key=f"feedback_not_helpful_{conversation_id}_{message_id}",
+            type="primary" if selected_rating == "not_helpful" else "secondary",
+            use_container_width=True,
+        ):
+            save_response_feedback(
+                user_id, conversation_id, message_id, "not_helpful",
+                question=question, provider=provider, model=model,
+                response_language=language,
+                retrieval_relevance=(evidence_confidence or {}).get("score"),
+                answer_support_status=(evidence_confidence or {}).get("answer_support", ""),
+                source_document_ids=[str(item.get("document_id") or item.get("id") or item.get("label")) for item in (sources or [])],
+            )
+            st.session_state[selected_key] = "not_helpful"
+            st.session_state[state_key] = True
+
+    if not st.session_state.get(state_key):
+        return
+
+    reason_options = [t(label_key, language) for _, label_key in FEEDBACK_REASONS]
+    existing_reasons = set(existing.get("reasons", []) if existing else [])
+    default_reasons = [t(label_key, language) for code, label_key in FEEDBACK_REASONS if code in existing_reasons]
+    with st.form(key=f"feedback_form_{conversation_id}_{message_id}", clear_on_submit=False):
+        selected_labels = st.multiselect(
+            t("feedback_reason", language), reason_options,
+            default=default_reasons,
+            key=f"feedback_reasons_{conversation_id}_{message_id}",
+        )
+        comment = st.text_area(
+            t("feedback_comment", language),
+            value=(existing or {}).get("comment", ""),
+            key=f"feedback_comment_{conversation_id}_{message_id}",
+        )
+        submitted = st.form_submit_button(t("feedback_submit", language), type="primary")
+    if submitted:
+        label_to_code = {t(label_key, language): code for code, label_key in FEEDBACK_REASONS}
+        save_response_feedback(
+            user_id, conversation_id, message_id, "not_helpful",
+            reasons=[label_to_code[label] for label in selected_labels],
+            comment=comment,
+            question=question, provider=provider, model=model,
+            response_language=language,
+            retrieval_relevance=(evidence_confidence or {}).get("score"),
+            answer_support_status=(evidence_confidence or {}).get("answer_support", ""),
+            source_document_ids=[str(item.get("document_id") or item.get("id") or item.get("label")) for item in (sources or [])],
+        )
+        st.session_state[state_key] = False
+        st.success(t("feedback_saved", language))
 
 
 def clear_user_session() -> None:
@@ -533,23 +695,52 @@ def clear_user_session() -> None:
     st.session_state["authenticated"] = False
 
 
-def render_authentication() -> None:
+def render_language_selector(container=None) -> str:
+    target = container or st
+    current = normalize_ui_language(st.session_state.get("ui_language", "en"))
+    selected = target.selectbox(
+        t("language", current), ["en", "mr"],
+        index=0 if current == "en" else 1,
+        format_func=lambda value: "English" if value == "en" else "मराठी",
+        key="ui_language_selector",
+    )
+    st.session_state["ui_language"] = normalize_ui_language(selected)
+    return st.session_state["ui_language"]
+
+
+def render_theme_selector(container=None) -> str:
+    target = container or st
+    current = st.session_state.get("theme", "dark")
+    selected = target.selectbox(
+        t("appearance", st.session_state.get("ui_language", "en")),
+        ["dark", "light"],
+        index=0 if current == "dark" else 1,
+        format_func=lambda value: t("dark_mode" if value == "dark" else "light_mode", st.session_state.get("ui_language", "en")),
+        key="theme_selector",
+    )
+    if selected != current:
+        st.session_state["theme"] = selected
+        st.rerun()
+    return selected
+
+
+def render_authentication(language: str = "en") -> None:
     st.markdown("<div style='max-width:560px;margin:8vh auto 0;'>", unsafe_allow_html=True)
     st.markdown("<h1 class='dashboard-title'>GR-SAARTHI</h1>", unsafe_allow_html=True)
-    st.markdown("<p class='dashboard-subtitle'>Secure access to Government Resolution Intelligence Assistant</p>", unsafe_allow_html=True)
-    login_tab, register_tab = st.tabs(["Login", "Register"])
+    st.markdown(f"<p class='dashboard-subtitle'>{t('app_subtitle', language)}</p>", unsafe_allow_html=True)
+    login_tab, register_tab = st.tabs([t("login", language), t("register", language)])
     with login_tab:
         with st.form("login_form"):
-            username = st.text_input("Username", key="login_username")
-            password = st.text_input("Password", type="password")
-            submitted = st.form_submit_button("Login", type="primary", use_container_width=True)
+            username = st.text_input(t("username", language), key="login_username")
+            password = st.text_input(t("password", language), type="password")
+            submitted = st.form_submit_button(t("login", language), type="primary", use_container_width=True)
         if submitted:
             if not username.strip() or not password:
-                st.error("Enter your username and password.")
+                st.error("वापरकर्ता नाव आणि पासवर्ड भरा." if language == "mr" else "Enter your username and password.")
             else:
                 user = authenticate_user(username, password)
                 if user is None:
-                    st.error("Incorrect username or password.")
+                    st.error("वापरकर्ता नाव किंवा पासवर्ड चुकीचा आहे." if language == "mr" else "Incorrect username or password.")
                 else:
                     st.session_state["authenticated"] = True
                     st.session_state["user_id"] = user["id"]
@@ -559,10 +750,10 @@ def render_authentication() -> None:
                     st.rerun()
     with register_tab:
         with st.form("register_form"):
-            new_username = st.text_input("Username", key="register_username")
-            new_password = st.text_input("Password", type="password")
-            confirm_password = st.text_input("Confirm Password", type="password")
-            submitted = st.form_submit_button("Create account", type="primary", use_container_width=True)
+            new_username = st.text_input(t("username", language), key="register_username")
+            new_password = st.text_input(t("password", language), type="password")
+            confirm_password = st.text_input(t("confirm_password", language), type="password")
+            submitted = st.form_submit_button(t("create_account", language), type="primary", use_container_width=True)
         if submitted:
             if not new_username.strip() or not new_password:
                 st.error("Username and password are required.")
@@ -575,11 +766,11 @@ def render_authentication() -> None:
     st.markdown("</div>", unsafe_allow_html=True)
 
 
-def render_human_verification_workflow(verification_results):
+def render_human_verification_workflow(verification_results, language="en"):
     pending = [item for item in verification_results if item.get("status") == "HUMAN_VERIFICATION_REQUIRED"]
     if not pending:
         return
-    st.markdown("### Human Verification Required")
+    st.markdown(f"### {t('human_required', language)}")
     st.info(
         "The official Maharashtra Government portal requires human CAPTCHA interaction. "
         "Open the official portal directly, complete the CAPTCHA there, locate the GR, "
@@ -590,25 +781,25 @@ def render_human_verification_workflow(verification_results):
             continue
         label = item.get("original_pdf") or item.get("filename") or item.get("document_id", "Unknown GR")
         st.markdown(f"**{label}**")
-        st.link_button("Open Official Maharashtra GR Portal", OFFICIAL_GR_PORTAL, key=f"open_official_gr_{index}")
+        st.link_button(t("open_official_portal", language), OFFICIAL_GR_PORTAL, key=f"open_official_gr_{index}")
         with st.form(f"human_verify_form_{index}", clear_on_submit=False):
             reference = st.text_input(
-                "Official Reference / संकेतांक",
+                t("official_reference", language),
                 value=item.get("reference") or item.get("reference_candidate") or "",
                 key=f"official_reference_{index}",
             )
             department = st.text_input(
-                "Official GR Department",
+                t("official_department", language),
                 value=item.get("department", ""),
                 key=f"official_department_{index}",
             )
-            official_date = st.text_input("Official GR Date", key=f"official_date_{index}")
-            title = st.text_input("Official GR Title", key=f"official_title_{index}")
+            official_date = st.text_input(t("official_date", language), key=f"official_date_{index}")
+            title = st.text_input(t("official_title", language), key=f"official_title_{index}")
             official_url = st.text_input(
-                "Official GR URL (optional; Maharashtra Government domain only)",
+                t("official_url", language),
                 key=f"official_url_{index}",
             )
-            submitted = st.form_submit_button("Continue Verification", type="primary")
+            submitted = st.form_submit_button(t("continue_verification", language), type="primary")
         if submitted:
             try:
                 result = complete_human_verification(item, {
@@ -632,9 +823,12 @@ def main():
     init_db()
 
     if not st.session_state.get("authenticated", False):
-        render_authentication()
+        render_theme_selector(st.sidebar)
+        language = render_language_selector()
+        render_authentication(language)
         return
 
+    language = normalize_ui_language(st.session_state.get("ui_language", "en"))
     user_id = int(st.session_state["user_id"])
     username = st.session_state["username"]
 
@@ -649,8 +843,10 @@ def main():
 
     # Sidebar Navigation & Settings Panel
     with st.sidebar:
-        st.markdown(f"**Logged in as:** {username}")
-        if st.button("+ New Chat", use_container_width=True):
+        language = render_language_selector(st.sidebar)
+        render_theme_selector(st.sidebar)
+        st.markdown(f"**{t('logged_in_as', language)}:** {username}")
+        if st.button(t("new_chat", language), use_container_width=True):
             st.session_state["active_conversation_id"] = create_conversation(user_id)
             st.session_state["question_input"] = ""
             st.session_state["active_nav"] = "Ask"
@@ -658,7 +854,7 @@ def main():
             st.session_state["history"] = history_for_user(user_id)
             st.rerun()
         conversations = list_conversations(user_id)
-        st.markdown("### My Chats")
+        st.markdown(f"### {t('my_chats', language)}")
         for conversation in conversations:
             label = conversation["title"]
             if len(label) > 32:
@@ -669,7 +865,7 @@ def main():
                     st.session_state["active_nav"] = "Ask"
                     st.session_state["nav_choice"] = "📌 Ask Question"
                     st.rerun()
-        if st.button("Logout", use_container_width=True):
+        if st.button(t("logout", language), use_container_width=True):
             clear_user_session()
             st.rerun()
         st.markdown("<hr style='border-color: #242254; margin: 1.2rem 0;'>", unsafe_allow_html=True)
@@ -685,16 +881,28 @@ def main():
         """, unsafe_allow_html=True)
 
         # Interactive Navigation Tabs
+        nav_options = [t("ask_question", language), t("history_tab", language)]
+        if st.session_state.get("nav_choice") not in nav_options:
+            st.session_state["nav_choice"] = nav_options[0]
         nav_choice = st.radio(
-            "Navigation",
-            ["📌 Ask Question", "📜 User History"],
+            t("navigation", language),
+            nav_options,
             key="nav_choice",
             label_visibility="collapsed"
         )
-        st.session_state["active_nav"] = "Ask" if "Ask" in nav_choice else "History"
+        st.session_state["active_nav"] = "Ask" if nav_choice == t("ask_question", language) else "History"
 
         persist_dir = "chroma_db_hf_google"
-        embedding_model = "sentence-transformers/all-MiniLM-L6-v2"
+        multilingual_enabled = os.getenv("MULTILINGUAL_RAG_ENABLED", "false").lower() in {"1", "true", "yes"}
+        if language == "mr" and multilingual_enabled:
+            persist_dir = "chroma_db_multilingual_test"
+            embedding_model = os.getenv("MULTILINGUAL_EMBEDDING_MODEL", "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2")
+            collection_name = os.getenv("MULTILINGUAL_COLLECTION", "rag_multilingual_test")
+        else:
+            embedding_model = "sentence-transformers/all-MiniLM-L6-v2"
+            collection_name = "rag_hf_embeddings_google_llm"
+        if language == "mr" and not multilingual_enabled:
+            st.caption("मराठी UI सुरू आहे. बहुभाषिक संग्रहाची स्वतंत्र चाचणी पूर्ण होईपर्यंत retrieval test mode मध्ये आहे.")
 
         provider_labels = {
             "huggingface": "Hugging Face",
@@ -703,7 +911,7 @@ def main():
             "extractive": "Extractive only (no LLM)",
         }
         provider = st.selectbox(
-            "LLM Provider",
+            t("provider", language),
             options=list(provider_labels),
             format_func=provider_labels.get,
             index=0,
@@ -711,24 +919,24 @@ def main():
         )
         if provider == "extractive":
             model = None
-            st.caption("Returns the retrieved passages without LLM generation.")
+            st.caption("मिळालेले उतारे LLM शिवाय दाखवले जातील." if language == "mr" else "Returns the retrieved passages without LLM generation.")
         else:
             model = st.text_input(
-                "Model",
+                t("model", language),
                 value=resolve_model(provider, None) or "",
                 help="Provider-specific model name. Leave the default unless you have configured another model.",
             )
 
         st.markdown("<hr style='border-color: #242254; margin: 1.2rem 0;'>", unsafe_allow_html=True)
-        st.markdown("### Document Sync")
+        st.markdown(f"### {t('document_sync', language)}")
         dept_folder = st.text_input(
-            "GitHub Department Folder",
+            t("github_folder", language),
             value="Higher_and_Technical_Education_Department"
         )
         
-        if st.button("Sync with GitHub", type="primary", use_container_width=True):
+        if st.button(t("sync_github", language), type="primary", use_container_width=True):
             list_github_files.cache_clear()
-            vector_store = get_vector_store(persist_dir, embedding_model)
+            vector_store = get_active_vector_store(persist_dir, embedding_model, collection_name, language)
             
             progress_bar = st.progress(0)
             status_text = st.empty()
@@ -738,7 +946,7 @@ def main():
                 progress_bar.progress(min(percent, 100))
                 status_text.text(f"Syncing [{idx + 1}/{total}]: {name}")
                 
-            with st.spinner("Syncing files from GitHub..."):
+            with st.spinner(t("syncing", language)):
                 sync_res = sync_repository(
                     department=dept_folder,
                     vector_store=vector_store,
@@ -757,7 +965,7 @@ def main():
                     f"• **Processing time**: {sync_res['elapsed_time']:.2f} seconds"
                 )
             else:
-                st.error(f"Sync Failed: {sync_res.get('error')}")
+                st.error(("समक्रमण अयशस्वी: " if language == "mr" else "Sync Failed: ") + str(sync_res.get("error")))
 
         # Quick History Count in Sidebar
         st.markdown("<hr style='border-color: #242254; margin: 1.2rem 0;'>", unsafe_allow_html=True)
@@ -786,44 +994,60 @@ def main():
         else:
             col_h1, col_h2 = st.columns([4, 1])
             with col_h2:
-                if st.button("🗑️ Clear History", use_container_width=True):
+                if st.button(t("clear_history", language), use_container_width=True):
                     st.session_state["history"] = []
-                    st.success("History cleared!")
+                    st.success("इतिहास साफ केला." if language == "mr" else "History cleared!")
                     st.rerun()
 
             st.markdown("<br>", unsafe_allow_html=True)
             for idx, item in enumerate(reversed(st.session_state["history"])):
                 with st.expander(f"💬 {item['question']} — {item['timestamp']}"):
-                    st.markdown(f"**Answer:**\n{item['answer']}")
+                    st.markdown(f"**{t('answer', language)}:**\n{item['answer']}")
                     st.caption(f"Provider: `{item['provider']}` | Model: `{item['model']}` | Response time: `{item.get('stats',{}).get('response_time', '2.15s')}`")
                     if item.get("sources"):
-                        st.markdown("**Sources Used:**")
+                        st.markdown(f"**{t('sources', language)}:**")
                         for src in item["sources"]:
                             score_text = src.get("score", "N/A")
                             st.write(f"• `{src['label']}` ({src['id']}) - {score_text}")
                     
-                    if st.button(f"🔁 Ask this question again", key=f"reask_hist_{idx}"):
+                    if st.button(t("ask_again", language), key=f"reask_hist_{idx}"):
                         st.session_state["pending_question"] = item["question"]
                         st.session_state["active_nav"] = "Ask"
                         st.rerun()
         return
 
     # VIEW 2: MAIN ASK QUESTION TAB
-    st.markdown("""
-        <div>
-            <h1 class="dashboard-title">GR-SAARTHI</h1>
-            <p class="dashboard-subtitle">Ask polished, source-grounded questions directly across Orgpedia GR documents synced from GitHub.</p>
-        </div>
-    """, unsafe_allow_html=True)
+        st.markdown(f"""
+            <div>
+                <h1 class="dashboard-title">GR-SAARTHI</h1>
+                <p class="dashboard-subtitle">{('शासन निर्णयांच्या स्रोताधारित प्रश्नांची उत्तरे मिळवा.' if language == 'mr' else 'Ask polished, source-grounded questions directly across Orgpedia GR documents synced from GitHub.')}</p>
+            </div>
+        """, unsafe_allow_html=True)
 
     active_conversation_id = st.session_state.get("active_conversation_id")
     if active_conversation_id:
-        st.markdown("### Current Conversation")
-        st.caption("Ask a follow-up below to continue this chat. Use + New Chat to start a separate topic.")
+        st.markdown(f"### {t('current_conversation', language)}")
+        st.caption(t("follow_up_hint", language))
         current_messages = get_recent_messages(user_id, int(active_conversation_id), limit=8)
+        current_feedback = get_feedback_for_messages(
+            user_id, [int(item["id"]) for item in current_messages if item.get("role") == "assistant"]
+        )
+        previous_question = ""
         for message in current_messages:
             with st.chat_message(message["role"]):
                 st.markdown(message["content"])
+                if message.get("role") == "user":
+                    previous_question = message["content"]
+                elif message.get("role") == "assistant":
+                    render_response_feedback(
+                        user_id=user_id,
+                        conversation_id=int(active_conversation_id),
+                        message_id=int(message["id"]),
+                        question=previous_question,
+                        language=language,
+                        evidence_confidence=None,
+                        sources=None,
+                    )
 
     # Question Input Container Card
     st.markdown("""
@@ -850,9 +1074,9 @@ def main():
     )
     # Main Question text area
     question_input = st.text_area(
-        "Question",
+        t("question", language),
         value=st.session_state["question_input"],
-        placeholder="Ask your question about Government Resolutions...",
+        placeholder=t("question_placeholder", language),
         height=110,
         key="question_input"
     )
@@ -861,16 +1085,14 @@ def main():
     btn_col1, btn_col2, btn_col3 = st.columns([1, 1, 1], gap="medium")
 
     with btn_col1:
-     with st.popover("🎤 Voice Msg", use_container_width=True):
+     with st.popover(t("voice", language), use_container_width=True):
 
         st.markdown(
             "<h4 style='margin-top:0; color:#F8FAFC;'>🎤 Speak or Upload Voice</h4>",
             unsafe_allow_html=True
         )
 
-        st.caption(
-            "Record your voice message or upload an audio clip of your question."
-        )
+        st.caption("आपला प्रश्न आवाजात रेकॉर्ड करा किंवा ऑडिओ फाइल अपलोड करा." if language == "mr" else "Record your voice message or upload an audio clip of your question.")
 
         # Record audio
         try:
@@ -903,7 +1125,7 @@ def main():
             st.audio(audio_bytes)
 
             if st.button(
-                "🗣️ Transcribe Voice to Text",
+                t("transcribe", language),
                 type="primary",
                 use_container_width=True,
                 key="transcribe_voice"
@@ -913,7 +1135,8 @@ def main():
                     try:
                         transcribed_text = transcribe_audio_to_text(
                             audio_bytes,
-                            provider=provider
+                            provider=provider,
+                            language=language,
                         )
 
                         if transcribed_text and transcribed_text.strip():
@@ -940,7 +1163,7 @@ def main():
                         )
             
      with btn_col2:
-      with st.popover("📎 Upload PDF / Image", use_container_width=True):
+      with st.popover(t("upload", language), use_container_width=True):
 
         st.markdown(
             "<h4 style='margin-top:0; color:#F8FAFC;'>📎 Upload Document</h4>",
@@ -948,7 +1171,7 @@ def main():
         )
 
         uploaded_doc = st.file_uploader(
-            "Choose TXT, PDF, PNG, or JPG",
+            t("choose_document", language),
             type=["txt", "pdf", "png", "jpg", "jpeg"],
             help="PDF text is extracted directly first; scanned PDFs use OCR when available.",
             key="doc_uploader"
@@ -964,7 +1187,7 @@ def main():
             else:
                 if st.session_state.get("uploaded_document_signature") != signature:
                     with st.spinner("Extracting document text..."):
-                        extraction = extract_document_text(uploaded_doc.name, file_bytes)
+                        extraction = extract_document_text(uploaded_doc.name, file_bytes, language=language)
                     st.session_state["uploaded_document_signature"] = signature
                     st.session_state["uploaded_document_text"] = extraction.text
                     st.session_state["uploaded_document_method"] = extraction.method
@@ -978,11 +1201,11 @@ def main():
             if warning:
                 st.warning(warning)
             if file_text:
-                with st.expander("Extracted Text Preview"):
+                with st.expander(t("extracted_preview", language)):
                     st.write(file_text[:3000])
 
             if st.button(
-                "📝 Use as Question",
+                t("use_as_question", language),
                 type="primary",
                 use_container_width=True
             ):
@@ -990,10 +1213,10 @@ def main():
                     st.session_state["pending_question"] = file_text
                     st.rerun()
                 else:
-                    st.error("The uploaded file is empty.")
+                    st.error("अपलोड केलेली फाइल रिकामी आहे." if language == "mr" else "The uploaded file is empty.")
 
     with btn_col3:
-        ask = st.button("Ask", type="primary", use_container_width=True)
+        ask = st.button(t("ask", language), type="primary", use_container_width=True)
 
     # Determine active question text
     active_question = question_input.strip() or st.session_state["question_input"].strip()
@@ -1017,7 +1240,7 @@ def main():
             st.stop()
 
         with st.spinner(f"Retrieving documents & generating answer with {provider}..."):
-            vector_store = get_vector_store(persist_dir, embedding_model)
+            vector_store = get_active_vector_store(persist_dir, embedding_model, collection_name, language)
             llm = get_llm(provider, resolved_model)
             conversation_history = get_recent_messages(user_id, conversation_id, limit=8)
             retrieval_question = contextualize_question(
@@ -1033,6 +1256,7 @@ def main():
                     question=active_question,
                     retrieval_question=retrieval_question,
                     conversation_history=conversation_history,
+                    response_language=language,
                 )
             except Exception as e:
                 st.warning(f"LLM generation failed. Using extractive fallback. Error: {e}")
@@ -1042,6 +1266,7 @@ def main():
                     question=active_question,
                     retrieval_question=retrieval_question,
                     conversation_history=conversation_history,
+                    response_language=language,
                 )
 
         # Verification is deliberately after retrieval/answer generation. It
@@ -1071,7 +1296,7 @@ def main():
                 st.caption(f"Provider diagnostic: {error_detail}")
 
         append_message(user_id, conversation_id, "user", active_question)
-        append_message(user_id, conversation_id, "assistant", result["answer"])
+        assistant_message_id = append_message_with_id(user_id, conversation_id, "assistant", result["answer"])
         now_str = datetime.datetime.now().strftime("%b %d, %Y %H:%M")
         if not st.session_state["history"] or st.session_state["history"][-1]["question"] != active_question:
             st.session_state["history"].append({
@@ -1096,9 +1321,13 @@ def main():
             confidence_color = {"High": "#34D399", "Medium": "#FBBF24", "Low": "#F87171"}.get(
                 confidence_level, "#94A3B8"
             )
+            confidence_label = (
+                "Retrieval Relevance" if evidence_confidence.get("answer_support") == "Insufficient Evidence"
+                else t("evidence_confidence", language)
+            )
             confidence_badge = (
                 f'<span class="confidence-badge" style="color:{confidence_color};border-color:{confidence_color};">'
-                f'Evidence Confidence: {confidence_score}% ({confidence_level})</span>'
+                f'{confidence_label}: {confidence_score}% ({confidence_level})</span>'
             )
         else:
             confidence_badge = '<span class="confidence-badge">Evidence Confidence unavailable</span>'
@@ -1109,7 +1338,7 @@ def main():
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
                     <div style="display: flex; align-items: center; gap: 10px;">
                         <span style="font-size: 1.4rem; color: #818CF8;">✨</span>
-                        <h2 style="margin: 0; font-size: 1.4rem; font-weight: 800; color: #F8FAFC;">Answer</h2>
+                        <h2 style="margin: 0; font-size: 1.4rem; font-weight: 800; color: #F8FAFC;">{t('answer', language)}</h2>
                     </div>
                     <div style="display: flex; gap: 8px; align-items: center;">
                         {confidence_badge}
@@ -1118,7 +1347,7 @@ def main():
             """, unsafe_allow_html=True)
 
             if evidence_confidence:
-                with st.expander("Why this confidence?"):
+                with st.expander(t("why_confidence", language)):
                     st.caption(evidence_confidence.get("reason", "Retrieval evidence was evaluated."))
                     st.caption(
                         f"{evidence_confidence.get('retrieved_chunks', 0)} scored chunks | "
@@ -1130,12 +1359,18 @@ def main():
                         "The available Government Resolution context provides limited evidence for this question. "
                         "Please verify the cited source documents."
                     )
+                if evidence_confidence.get("answer_support") == "Insufficient Evidence":
+                    st.warning(
+                        "Answer Support: Insufficient Evidence. The percentage above reflects retrieval relevance, not answer accuracy."
+                        if language == "en" else
+                        "उत्तरासाठी पुरेसा पुरावा उपलब्ध नाही. वरील टक्केवारी retrieval relevance दर्शवते, उत्तराची अचूकता नाही."
+                    )
 
             st.markdown(f"<div style='font-size: 1.02rem; line-height: 1.65; color: #F1F5F9;'>{result['answer']}</div>", unsafe_allow_html=True)
 
             verification_results = result.get("verification", [])
             if verification_results:
-                st.markdown("### GR Verification")
+                st.markdown(f"### {t('verification', language)}")
                 counts = {}
                 for verification in verification_results:
                     status = verification.get("status", "VERIFICATION_ERROR")
@@ -1158,7 +1393,7 @@ def main():
                     summary.append(f"🟡 {counts['HUMAN_VERIFICATION_REQUIRED']} Require human verification")
                 st.write("  |  ".join(summary))
                 st.caption(f"{len(verification_results)} unique source GR(s) retrieved. Evidence Confidence is separate. Ollama selection does not disable verification.")
-                with st.expander("Source verification details"):
+                with st.expander(t("source_details", language)):
                     for verification in verification_results:
                         status = verification.get("status", "VERIFICATION_ERROR")
                         icon = {"VERIFIED": "🟢", "UNVERIFIED": "🟡", "MISMATCH": "🔴",
@@ -1181,14 +1416,14 @@ def main():
 
             # Full Copyable Markdown Response Expander
             st.markdown("<br>", unsafe_allow_html=True)
-            with st.expander("🔗 Copyable full response"):
+            with st.expander(t("copy_response", language)):
                 st.code(format_rag_response(result), language="markdown")
 
         # Right Column: Sources Used Cards
         with source_col:
-            st.markdown("""
+            st.markdown(f"""
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
-                    <h2 style="margin: 0; font-size: 1.4rem; font-weight: 800; color: #F8FAFC;">Sources Used</h2>
+                    <h2 style="margin: 0; font-size: 1.4rem; font-weight: 800; color: #F8FAFC;">{t('sources', language)}</h2>
                 </div>
             """, unsafe_allow_html=True)
 
@@ -1208,12 +1443,25 @@ def main():
                         </div>
                     </div>
                 """, unsafe_allow_html=True)
-                with st.expander("View Snippet"):
+                with st.expander(t("view_snippet", language)):
                     st.write(source.get("snippet", ""))
+
+        if assistant_message_id is not None:
+            render_response_feedback(
+                user_id=user_id,
+                conversation_id=conversation_id,
+                message_id=assistant_message_id,
+                question=active_question,
+                language=language,
+                provider=provider,
+                model=resolved_model,
+                evidence_confidence=evidence_confidence,
+                sources=result.get("sources", []),
+            )
 
     # Keep the optional human workflow available after Streamlit reruns caused
     # by form submission, without blocking or resetting the current chat.
-    render_human_verification_workflow(st.session_state.get("verification_results", []))
+    render_human_verification_workflow(st.session_state.get("verification_results", []), language)
 
     # USER HISTORY EXPANDER / SECTION AT THE BOTTOM OF THE MAIN PAGE
     st.markdown("<br><hr style='border-color: #242254; margin: 2rem 0;'>", unsafe_allow_html=True)

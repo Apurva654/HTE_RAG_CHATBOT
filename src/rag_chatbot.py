@@ -27,12 +27,15 @@ except ImportError:
     ChatOllama = None
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from retrieval_confidence import calculate_evidence_confidence
-from document_extractor import extract_document_text
+from retrieval_confidence import assess_answer_support, calculate_evidence_confidence
+from document_extractor import detect_document_language, extract_document_text
 
 DEFAULT_GEMINI_MODEL = "gemini-2.0-flash"
 DEFAULT_OLLAMA_MODEL = "llama3.2"
 DEFAULT_HF_MODEL = "google/gemma-2-2b-it"
+EMBEDDING_MODEL_EN = "sentence-transformers/all-MiniLM-L6-v2"
+EMBEDDING_MODEL_MULTILINGUAL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+MULTILINGUAL_TEST_COLLECTION = "rag_multilingual_test"
 
 # Hardcoded optimized backend retrieval settings
 SEARCH_TYPE = "mmr"
@@ -160,6 +163,7 @@ def embed_documents(
     department: str,
     pages: List[tuple[int, str]] | None = None,
     extraction_method: str = "direct_text",
+    language: str | None = None,
 ) -> List[Document]:
     """Chunk a text document and create Document objects with metadata."""
     page_items = pages or [(None, text)]
@@ -174,6 +178,7 @@ def embed_documents(
             "source": "github",
             "extraction_method": extraction_method,
             "ocr_used": extraction_method == "ocr",
+            "language": language or detect_document_language(filename, page_text),
         }
         if page_number is not None:
             metadata["page"] = page_number
@@ -233,6 +238,7 @@ def sync_repository(
                 department=department,
                 pages=extraction.pages if file["file_type"] == "pdf" else None,
                 extraction_method=extraction.method,
+                language=detect_document_language(file["name"], extraction.text),
             )
             
             if status == "update":
@@ -288,10 +294,10 @@ def build_embeddings(model: str):
 # ----------------------------------------------------------------------------------------
 def build_or_load_vector_store(
     persist_dir: str = "chroma_db_hf_google",
-    embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2",
+    embedding_model: str = EMBEDDING_MODEL_EN,
+    collection_name: str = "rag_hf_embeddings_google_llm",
 ) -> Chroma:
     embeddings = build_embeddings(embedding_model)
-    collection_name = "rag_hf_embeddings_google_llm"
     persist_path = Path(persist_dir)
     if not persist_path.is_absolute():
         persist_path = PROJECT_ROOT / persist_path
@@ -436,7 +442,7 @@ def build_source_items(documents: List[Document]) -> List[Dict[str, str]]:
 # ----------------------------------------------------------------------------------------
 # STEP 7 - RETRIEVAL AND ANSWER GENERATION 🤺
 # ----------------------------------------------------------------------------------------
-def build_extractive_answer(retrieved_docs: List[Document]) -> str:
+def build_extractive_answer(retrieved_docs: List[Document], response_language: str = "en") -> str:
     if not retrieved_docs:
         return "I could not find relevant text in the files."
 
@@ -451,10 +457,12 @@ def build_extractive_answer(retrieved_docs: List[Document]) -> str:
         excerpt = text[:650].rsplit(" ", 1)[0] if len(text) > 650 else text
         snippets.append(f"- **Passage {index}** ({label})\n  {excerpt}")
 
+    heading = "**उद्धरणात्मक उत्तर**" if response_language == "mr" else "**Extractive response**"
+    sources_heading = "**स्रोत**" if response_language == "mr" else "**Sources**"
     return (
-        "**Extractive response**\n\n"
+        f"{heading}\n\n"
         + "\n\n".join(snippets)
-        + f"\n\n**Sources**\n{format_sources(retrieved_docs[:4])}"
+        + f"\n\n{sources_heading}\n{format_sources(retrieved_docs[:4])}"
     )
 
 
@@ -563,6 +571,7 @@ def answer_question_with_sources(
     search_type: str = SEARCH_TYPE,
     max_context_chars: int = MAX_CONTEXT_CHARS,
     max_retries: int = MAX_RETRIES,
+    response_language: str = "en",
 ) -> Dict[str, object]:
     start_time = time.time()
     retrieval_question = (retrieval_question or question).strip()
@@ -596,12 +605,15 @@ def answer_question_with_sources(
     source_items = build_source_items(retrieved_docs) if retrieved_docs else []
 
     default_answer = (
-    "I could not find sufficient information in the retrieved "
-    "Government Resolution documents to answer this question."
-     )
+        "मिळालेल्या शासन निर्णयाच्या संदर्भात या प्रश्नाचे उत्तर देण्यासाठी पुरेशी माहिती सापडली नाही."
+        if response_language == "mr" else
+        "I could not find sufficient information in the retrieved Government Resolution documents to answer this question."
+    )
     if llm is None:
+        answer = build_extractive_answer(retrieved_docs, response_language) if retrieved_docs else default_answer
+        evidence_confidence = assess_answer_support(answer, evidence_confidence)
         return {
-            "answer": build_extractive_answer(retrieved_docs) if retrieved_docs else default_answer,
+            "answer": answer,
             "sources": source_items,
             "retrieved_docs": retrieved_docs,
             "evidence_confidence": evidence_confidence,
@@ -618,7 +630,11 @@ def answer_question_with_sources(
             "system",
             "You are a file-grounded assistant. Answer only from the provided context. "
             "If the context does not contain the answer, say you do not know based on the files. "
-            "Give a polished, precise, structured answer.",
+            "Do not invent a GR number, date, amount, department, provision, or conclusion. "
+            "Give a polished, precise, structured answer. "
+            + ("Respond in clear professional Marathi. Preserve GR numbers, dates, amounts, and source labels exactly. "
+               "If the evidence is insufficient, explicitly state that the information was not found in the retrieved files."
+               if response_language == "mr" else "Respond in English."),
         ),
         (
             "human",
@@ -632,7 +648,7 @@ def answer_question_with_sources(
     
     # Keep a useful answer available even when the optional LLM provider is
     # unavailable. Retrieval has already succeeded at this point.
-    answer_text = build_extractive_answer(retrieved_docs) if retrieved_docs else default_answer
+    answer_text = build_extractive_answer(retrieved_docs, response_language) if retrieved_docs else default_answer
     fallback_used = False
     llm_error = None
     try:
@@ -661,6 +677,7 @@ def answer_question_with_sources(
         llm_error = f"{type(exc).__name__}: {exc}"
 
     elapsed = time.time() - start_time
+    evidence_confidence = assess_answer_support(answer_text.strip(), evidence_confidence)
     return {
         "answer": answer_text.strip(),
         "sources": source_items,
