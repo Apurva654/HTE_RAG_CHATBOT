@@ -5,7 +5,6 @@ from __future__ import annotations
 UI_TEXT = {
     "en": {
         "language": "Language / भाषा",
-        "app_subtitle": "Government Resolution Intelligence Assistant",
         "login": "Login", "register": "Register", "username": "Username",
         "password": "Password", "confirm_password": "Confirm Password",
         "create_account": "Create account", "logout": "Logout",
@@ -28,7 +27,6 @@ UI_TEXT = {
     },
     "mr": {
         "language": "भाषा / Language",
-        "app_subtitle": "शासन निर्णय बुद्धिमत्ता सहाय्यक",
         "login": "लॉगिन", "register": "नोंदणी", "username": "वापरकर्ता नाव",
         "password": "पासवर्ड", "confirm_password": "पासवर्डची पुष्टी करा",
         "create_account": "खाते तयार करा", "logout": "लॉगआउट",

@@ -36,7 +36,10 @@ def needs_context(current_question: str, messages: list[dict[str, Any]]) -> bool
     # An explicit GR identifier normally makes the question self-contained.
     if re.search(r"\b(?:GR|G\.R\.|Government Resolution)\s*[A-Za-z0-9][A-Za-z0-9_./-]*", question, re.IGNORECASE):
         return False
-    return bool(_FOLLOW_UP_PATTERN.search(question)) or len(question.split()) <= 7
+    # Short does not mean follow-up: standalone factual questions such as
+    # "Number of accredited Institutes in HTE department?" must retain their
+    # retrieval terms. Explicit reference language remains contextualized.
+    return bool(_FOLLOW_UP_PATTERN.search(question))
 
 
 def _deterministic_contextualization(current_question: str, messages: list[dict[str, Any]]) -> str:

@@ -1,0 +1,412 @@
+GR SAARTHI – GOVERNMENT DATASET REFERENCE
+Higher & Technical Education Department, Government of Maharashtra
+
+PURPOSE
+This document contains structured, project-ready answers and official government sources for the requirements identified for the GR Saarthi project.
+
+============================================================
+1. GRs / ACTS / CIRCULARS RELATED TO NEP, NITI AAYOG, MISTRA AND MoE
+============================================================
+
+Answer:
+For Higher & Technical Education, the GR-processing system should collect and analyse Government Resolutions (GRs), Acts, Notifications and Circulars issued by the Government of Maharashtra and relevant Central Government authorities.
+
+For NEP 2020, Maharashtra constituted committees to prepare an implementation roadmap. HTED NEP committee documents cover multidisciplinary education, restructuring of higher-education institutions, research-intensive and teaching-intensive institutions, and transformation of existing HEIs.
+
+For the Ministry of Education (MoE), the official Annual Report 2024–25 provides information on implementation of NEP 2020 and schemes such as PM-USHA. PM-USHA was approved with an outlay of Rs. 12,926.10 crore up to 31 March 2026.
+
+Recommended GR metadata:
+GR Number
+Date
+Department
+Subject
+Scheme/Policy
+Previous Provision
+New Provision
+Effective Date
+Related Act/Rule
+Keywords
+Source PDF
+
+Purpose:
+This metadata allows GR Saarthi to answer questions such as:
+- What changed between two GRs?
+- Which GR introduced this provision?
+- What is the latest provision for a particular scheme?
+
+Primary sources:
+HTED Government Resolutions
+HTED NEP Knowledge Sharing / Committee Reports
+Ministry of Education Annual Reports
+
+============================================================
+2. SUMMARY OF SCHOLARSHIPS BELONGING TO EBC CATEGORY
+============================================================
+
+Important scheme:
+Rajarshi Chhatrapati Shahu Maharaj Shikshan Shulk Shishyavrutti Yojna
+
+Department:
+Higher & Technical Education Department
+
+Implementing Directorate:
+Directorate of Technical Education
+
+Target group:
+EBC / EWS eligible students
+
+Important eligibility information:
+- Family income limit: up to Rs. 8 lakh
+- Eligible students must satisfy the applicable EBC/EWS conditions.
+- Students must be admitted to eligible Diploma, Degree or Postgraduate Technical/Professional courses.
+- Admission is through the prescribed Centralized Admission Process (CAP), where applicable.
+- Course and institution must be covered under the scheme.
+- Benefits depend on the applicable scheme provisions.
+- Payment is made through MahaDBT to the Aadhaar-seeded bank account.
+
+Benefits listed on the MahaDBT scheme information:
+- Male students: 50% tuition fee + 50% examination fee
+- Female students: 100% tuition fee + 100% examination fee
+
+Relevant GR history referenced by the current scheme information includes:
+- 7 October 2017
+- 1 March 2018
+- 31 March 2018
+- 11 July 2019
+- 8 July 2024
+
+Important:
+Do not classify every MahaDBT scholarship as an EBC scholarship. Schemes should be classified by department, target category and eligibility.
+
+Primary sources:
+MahaDBT Scheme Data
+Maharashtra Government GRs
+HTED / DTE scholarship-related GRs
+
+============================================================
+3. GENERATE COMPARISON OF GRs
+============================================================
+
+Answer:
+The system should compare two or more Government Resolutions and identify what has changed.
+
+Recommended comparison fields:
+- GR Number
+- Date
+- Subject
+- Eligibility
+- Income limit
+- Benefits
+- Courses covered
+- Applicable date
+- Authority
+- Added provisions
+- Removed provisions
+- Modified provisions
+
+Recommended output structure:
+
+GR 1:
+Previous provision
+
+GR 2:
+New provision
+
+Change:
+Exact difference between the two provisions
+
+Example:
+For the EBC scholarship, the current MahaDBT scheme information references multiple GRs from 2017, 2018, 2019 and 2024. These can be treated as a GR-version chain.
+
+GR Saarthi should therefore be able to answer:
+"What changed in the 2024 GR compared with the earlier scholarship GRs?"
+
+The answer should quote/paraphrase the relevant provision and provide the GR number, date and page/section.
+
+============================================================
+4. STATISTICS REGARDING EXPENDITURE DURING ANY FINANCIAL YEAR
+============================================================
+
+Answer:
+Expenditure analysis should use three levels of government financial documents:
+
+1. Budget Estimate (BE)
+   Amount originally provided in the Budget.
+
+2. Revised Estimate (RE)
+   Revised provision during the financial year.
+
+3. Actual Expenditure
+   Amount actually spent during the financial year.
+
+HTED official Reports include Annual Reports and Audit & Account Reports. These can provide financial statements and expenditure-related information.
+
+For FY 2025–26:
+The reported overall allocation for Maharashtra Higher & Technical Education was approximately Rs. 16,261.56 crore.
+
+For FY 2024–25:
+The reported revised estimate was approximately Rs. 14,248.02 crore.
+
+IMPORTANT:
+Budget allocation is NOT the same as actual expenditure.
+
+Recommended dataset fields:
+Financial Year
+Department
+Scheme
+Budget Estimate
+Revised Estimate
+Actual Expenditure
+Difference
+Utilisation Percentage
+Source Document
+
+Formula:
+Utilisation % = (Actual Expenditure / Revised Provision) × 100
+
+============================================================
+5. CHECK ELIGIBILITY FOR SCHOLARSHIP SCHEME
+============================================================
+
+Example: EBC / Rajarshi Chhatrapati Shahu Maharaj Shikshan Shulk Shishyavrutti Yojna
+
+Major conditions:
+- Applicant must satisfy the applicable EBC/EWS eligibility conditions.
+- Family income limit is up to Rs. 8 lakh.
+- Student must be admitted to an eligible Diploma, Degree or Postgraduate technical/professional course.
+- Admission must satisfy the applicable CAP requirements where prescribed.
+- Course and institution must be covered under the scheme.
+- Required documents and application conditions must be fulfilled.
+- Payment is made through MahaDBT according to the scheme rules.
+
+Recommended GR Saarthi response format:
+
+Eligible: YES / NO
+
+Reason:
+- Income condition
+- Course eligibility
+- Admission/CAP condition
+- Category condition
+- Required documents
+- Other applicable conditions
+
+Source:
+GR number + GR date + page/section
+
+IMPORTANT:
+Eligibility should always be determined from the latest applicable government GR/scheme document, not only from a generic summary.
+
+============================================================
+6. BUDGET PROVISION DURING FINANCIAL YEAR AND EXPENDITURE THEREOF
+============================================================
+
+Answer:
+The system should distinguish between:
+
+Budget Provision:
+Amount provided/sanctioned in the government budget.
+
+Revised Provision:
+Amount revised during the financial year.
+
+Actual Expenditure:
+Amount actually spent.
+
+Example:
+For FY 2025–26, the reported overall allocation for Maharashtra Higher & Technical Education was approximately Rs. 16,261.56 crore.
+
+For scheme-level analysis, use the relevant Maharashtra Budget documents, DTE programme budget documents, Annual Reports and Audit & Account Reports.
+
+Recommended output:
+Financial Year
+Department
+Scheme
+Budget Provision
+Revised Provision
+Actual Expenditure
+Unspent Amount
+Utilisation %
+
+Formula:
+Unspent Amount = Revised Provision - Actual Expenditure
+
+Utilisation % = (Actual Expenditure / Revised Provision) × 100
+
+============================================================
+7. NUMBER OF ACCREDITED INSTITUTES
+============================================================
+
+Current HTED information:
+The Higher & Technical Education Department website currently displays:
+
+- 5,841 colleges
+- 65 universities
+- 206 autonomous colleges
+- 2,375 NAAC-accredited institutions
+
+Therefore:
+
+Answer:
+According to the current Higher & Technical Education Department, Government of Maharashtra website, Maharashtra has 2,375 NAAC-accredited institutions.
+
+Important:
+Do not use an older 2023 figure when answering a current question if the latest official HTED figure is available.
+
+For historical analysis, store:
+Year
+Number of NAAC-accredited institutions
+Number of NBA-accredited programmes
+Number of universities
+Number of colleges
+Source document
+
+============================================================
+8. CHANGES IN ADMISSION RULES
+============================================================
+
+Answer:
+Admission rules should be analysed using:
+- Maharashtra Unaided Private Professional Educational Institutions (Regulation of Admissions and Fees) Act, 2015
+- Government Notifications
+- Government Resolutions
+- DTE admission notifications
+- CAP admission notices
+- Relevant AICTE rules where adopted by Maharashtra
+
+Important recent example:
+A Government of Maharashtra notification dated 4 June 2025 amended eligibility conditions for professional undergraduate and postgraduate courses following changes introduced through AICTE's Approval Process Handbook 2024–27.
+
+The notification also included UCEED at the state level for admission to Design courses and modified eligibility provisions for certain architecture postgraduate courses.
+
+DTE also publishes current CAP-related notifications for technical professional Diploma, Degree and PG courses.
+
+Recommended comparison:
+Old Admission Rule
+New Admission Rule
+Reason for Change
+Effective Academic Year
+Applicable Course
+Applicable Category
+Source Notification/GR
+Page/Section
+
+Example format:
+Old provision:
+Previous admission eligibility.
+
+New provision:
+Updated admission eligibility.
+
+Reason:
+Government/AICTE policy change.
+
+Effective from:
+Relevant academic year.
+
+Source:
+HTED notification / GR / DTE CAP document.
+
+============================================================
+RECOMMENDED GR SAARTHI DATASET STRUCTURE
+============================================================
+
+Create the dataset using these 8 modules:
+
+1. NEP / Policy
+   Sources: HTED + Ministry of Education
+
+2. Scholarships
+   Sources: MahaDBT + HTED + DTE GRs
+
+3. GR Comparison
+   Sources: Maharashtra Government GR repository
+
+4. Expenditure Statistics
+   Sources: Maharashtra Budget + Annual Reports + Audit Reports
+
+5. Scholarship Eligibility
+   Sources: Scheme GR + MahaDBT
+
+6. Budget & Expenditure
+   Sources: Maharashtra Budget + DTE/HTED financial documents
+
+7. Accreditation
+   Sources: HTED + NAAC + NBA
+
+8. Admission Changes
+   Sources: HTED Acts/Notifications + DTE CAP notifications
+
+============================================================
+RECOMMENDED ANSWER FORMAT FOR GR SAARTHI
+============================================================
+
+Every generated answer should contain:
+
+ANSWER:
+Clear answer in simple language.
+
+SOURCE:
+Government department / authority.
+
+DOCUMENT:
+GR / Act / Notification / Report name.
+
+GR / DOCUMENT NUMBER:
+Exact number where available.
+
+DATE:
+Official issue date.
+
+PAGE / SECTION:
+Exact page or section supporting the answer.
+
+KEY PROVISION:
+Relevant government provision.
+
+LATEST STATUS:
+Whether the provision is current or historical.
+
+SOURCE PDF:
+Official government PDF/reference.
+
+This makes every answer auditable and helps prevent unsupported AI-generated answers.
+
+============================================================
+OFFICIAL SOURCES TO COLLECT
+============================================================
+
+1. Maharashtra Higher & Technical Education Department
+   Government Resolutions, Acts, Rules, NEP documents and Reports.
+
+2. Maharashtra Government GR Portal
+   Government Resolution repository.
+
+3. MahaDBT
+   Scholarship scheme details and scholarship-related GR references.
+
+4. Directorate of Technical Education, Maharashtra
+   Admission/CAP notifications, technical education budget/programme documents and circulars.
+
+5. Ministry of Education, Government of India
+   NEP 2020 implementation, PM-USHA and annual reports.
+
+6. NAAC
+   Accreditation information.
+
+7. NBA
+   Accreditation information for technical/professional programmes.
+
+============================================================
+IMPORTANT DATA QUALITY RULES
+============================================================
+
+- Prefer official Government PDFs over secondary websites.
+- Store the GR number and date whenever available.
+- Store the page number/section for important claims.
+- Do not confuse budget allocation with actual expenditure.
+- Do not mix current figures with historical figures.
+- For eligibility questions, use the latest applicable GR.
+- When multiple GRs modify the same scheme, maintain a version history.
+- Preserve the original PDF as evidence for every important dataset entry.
+- Record source URL/document identifier for every entry.
